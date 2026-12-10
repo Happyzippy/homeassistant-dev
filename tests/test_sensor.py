@@ -155,12 +155,17 @@ async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> No
 
     state = hass.states.get(SENSOR)
     buckets = state.attributes["buckets"]
-    # One bucket, one sample: 10% total = 7.7 kWh, max == the full hour, not 3.85
-    assert len(buckets) == 1
-    b = next(iter(buckets.values()))
-    assert abs(b["s"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
-    assert b["w"] == 1.0
-    assert abs(b["M"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+    # Single Monday sample bleeds to all 5 workdays at that hour
+    h = (now - timedelta(minutes=50)).hour
+    workday_buckets = [
+        b
+        for k, b in buckets.items()
+        if k.endswith(f"-{h}") and k[0].isdigit() and int(k[0]) < 5
+    ]
+    assert len(workday_buckets) == 5
+    for b in workday_buckets:
+        assert abs(b["s"] / b["w"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+        assert abs(b["M"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
 
 
 async def test_sparse_history_falls_back_to_global_avg(hass: HomeAssistant) -> None:

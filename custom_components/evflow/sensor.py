@@ -141,28 +141,40 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         # with the day-type hourly profile using a constant weight.
         specific: dict[str, list[float]] = {}
         daytype: dict[str, list[float]] = {}
-        pair: dict[str, str] = {}
         latest: dict[str, datetime] = {}
         for t, kwh in hourly.items():
-            k1, k2 = _bucket_key(t), _daytype_key(t)
-            specific.setdefault(k1, []).append(kwh)
-            daytype.setdefault(k2, []).append(kwh)
-            pair[k1] = k2
-            latest[k1] = t
-        for k1, vals in specific.items():
-            k2 = pair[k1]
-            dt_vals = daytype[k2]
-            spec_avg = sum(vals) / len(vals)
-            dt_avg = sum(dt_vals) / len(dt_vals)
-            blended = BACKFILL_BLEND * spec_avg + (1 - BACKFILL_BLEND) * dt_avg
-            self._buckets[k1] = {
-                "s": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, blended)),
-                "w": float(len(vals)),
-                "M": max(
-                    MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, max(max(vals), max(dt_vals)))
-                ),
-                "t": latest[k1].isoformat(),
-            }
+            specific.setdefault(_bucket_key(t), []).append(kwh)
+            daytype.setdefault(_daytype_key(t), []).append(kwh)
+            latest[_bucket_key(t)] = t
+        # Write every (weekday, hour) bucket: blend the specific day profile
+        # with the day-type hourly profile where both exist; where only the
+        # day-type profile has data, bleed it to all weekdays of that type.
+        for wd in range(7):
+            for h in range(24):
+                k1 = f"{wd}-{h}"
+                k2 = f"{'e' if wd >= 5 else 'w'}-{h}"
+                dt_vals = daytype.get(k2, [])
+                if not dt_vals:
+                    continue
+                dt_avg = sum(dt_vals) / len(dt_vals)
+                vals = specific.get(k1)
+                if vals:
+                    spec_avg = sum(vals) / len(vals)
+                    blended = BACKFILL_BLEND * spec_avg + (1 - BACKFILL_BLEND) * dt_avg
+                    m = max(max(vals), max(dt_vals))
+                    w = float(len(vals))
+                    t = latest[k1]
+                else:
+                    blended = dt_avg
+                    m = max(dt_vals)
+                    w = 0.5  # day-type-only evidence, lighter weight
+                    t = dt_util.utcnow()
+                self._buckets[k1] = {
+                    "s": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, blended)),
+                    "w": w,
+                    "M": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, m)),
+                    "t": t.isoformat(),
+                }
         if states:
             self._prev_soc = float(states[-1].state)
 
