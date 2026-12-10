@@ -17,7 +17,6 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    BACKFILL_BLEND,
     BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
     DOMAIN,
@@ -26,6 +25,7 @@ from .const import (
     LAMBDA_PER_WEEK,
     MAX_HOURLY_KWH,
     MIN_HOURLY_KWH,
+    MIN_SAMPLES,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,6 +65,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._attr_unique_id = f"{entry.entry_id}_usage_forecast"
         # bucket key -> {"s": sum, "w": weight, "M": max, "t": iso}
         self._buckets: dict[str, dict] = {}
+        self._day_totals: dict[int, float] = {}
         self._pending_kwh = 0.0
         self._prev_soc: float | None = None
 
@@ -74,6 +75,9 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         if last is not None:
             for key, b in (last.attributes.get("buckets") or {}).items():
                 self._buckets[key] = b
+            self._day_totals = {
+                int(k): v for k, v in (last.attributes.get("day_totals") or {}).items()
+            }
 
         state = self._hass.states.get(self._battery_sensor)
         if state is not None and state.state not in ("unknown", "unavailable"):
@@ -146,35 +150,54 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             specific.setdefault(_bucket_key(t), []).append(kwh)
             daytype.setdefault(_daytype_key(t), []).append(kwh)
             latest[_bucket_key(t)] = t
-        # Write every (weekday, hour) bucket: blend the specific day profile
-        # with the day-type hourly profile where both exist; where only the
-        # day-type profile has data, bleed it to all weekdays of that type.
+        # Per-weekday daily totals: independent of when in the day the
+        # driving happened, so the day average stays stable.
+        daily: dict[int, list[float]] = {}
+        for t, kwh in hourly.items():
+            daily.setdefault(t.weekday(), []).append(0.0)
+        day_totals: dict[int, float] = {}
+        per_day: dict[tuple[int, int], float] = {}
+        for t, kwh in hourly.items():
+            per_day[(t.weekday(), t.date())] = (
+                per_day.get((t.weekday(), t.date()), 0.0) + kwh
+            )
+        for (wd, _d), total in per_day.items():
+            daily.setdefault(wd, []).append(total)
+        for wd, totals in daily.items():
+            if totals:
+                day_totals[wd] = sum(totals) / len(totals)
+        self._day_totals = day_totals
+        # Specific weekday buckets keep their own avg/max once they have
+        # enough samples; below MIN_SAMPLES the day-type profile fills in.
+        for k1, vals in specific.items():
+            if len(vals) < MIN_SAMPLES:
+                continue
+            avg = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, sum(vals) / len(vals)))
+            m = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, max(vals)))
+            self._buckets[k1] = {
+                "s": avg * len(vals),
+                "w": float(len(vals)),
+                "M": m,
+                "t": latest[k1].isoformat(),
+            }
         for wd in range(7):
             for h in range(24):
                 k1 = f"{wd}-{h}"
+                if k1 in self._buckets:
+                    continue
                 k2 = f"{'e' if wd >= 5 else 'w'}-{h}"
                 dt_vals = daytype.get(k2, [])
                 if not dt_vals:
                     continue
-                dt_avg = sum(dt_vals) / len(dt_vals)
-                vals = specific.get(k1)
-                if vals:
-                    spec_avg = sum(vals) / len(vals)
-                    blended = BACKFILL_BLEND * spec_avg + (1 - BACKFILL_BLEND) * dt_avg
-                    m = max(max(vals), max(dt_vals))
-                    w = float(len(vals))
-                    t = latest[k1]
-                else:
-                    blended = dt_avg
-                    m = max(dt_vals)
-                    w = 0.5  # day-type-only evidence, lighter weight
-                    t = dt_util.utcnow()
-                blended = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, blended))
+                dt_avg = max(
+                    MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, sum(dt_vals) / len(dt_vals))
+                )
+                m = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, max(dt_vals)))
                 self._buckets[k1] = {
-                    "s": blended * w,
-                    "w": w,
-                    "M": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, m)),
-                    "t": t.isoformat(),
+                    "s": dt_avg * 0.5,
+                    "w": 0.5,  # day-type-only evidence, lighter weight
+                    "M": m,
+                    "t": dt_util.utcnow().isoformat(),
                 }
         if states:
             self._prev_soc = float(states[-1].state)
@@ -238,6 +261,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             "forecast_start": start.isoformat(),
             "forecast_avg": avg,
             "forecast_max": mx,
+            "day_totals": {str(k): round(v, 2) for k, v in self._day_totals.items()},
             "buckets": self._buckets,
         }
 

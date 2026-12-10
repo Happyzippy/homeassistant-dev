@@ -36,7 +36,7 @@ async def _setup(hass: HomeAssistant) -> None:
 
 def _bucket_sums(hass: HomeAssistant) -> list[float]:
     state = hass.states.get(SENSOR)
-    return [b["s"] for b in state.attributes["buckets"].values()]
+    return [b["s"] / b["w"] for b in state.attributes["buckets"].values()]
 
 
 async def test_forecast_sensor_created(hass: HomeAssistant) -> None:
@@ -192,8 +192,8 @@ async def test_sparse_history_falls_back_to_global_avg(hass: HomeAssistant) -> N
     assert 0.0 in avg
 
 
-async def test_backfill_blends_specific_and_daytype(hass: HomeAssistant) -> None:
-    """Backfill blends each weekday-hour with the day-type hourly profile (0.5)."""
+async def test_backfill_specific_wins_daytype_fills_gaps(hass: HomeAssistant) -> None:
+    """Buckets with >= MIN_SAMPLES keep their own value; others get day-type fill."""
     from homeassistant.core import State
 
     base = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
@@ -202,22 +202,25 @@ async def test_backfill_blends_specific_and_daytype(hass: HomeAssistant) -> None
         monday += timedelta(days=1)
     tuesday = monday + timedelta(days=1)
     h = monday.hour
-    states = [
-        State(
-            "sensor.enyaq_battery_level",
-            "80",
-            last_updated=monday - timedelta(minutes=30),
-        ),
-        State("sensor.enyaq_battery_level", "70", last_updated=monday),  # Mon: 7.7 kWh
-        State(
-            "sensor.enyaq_battery_level",
-            "80",
-            last_updated=tuesday - timedelta(minutes=30),
-        ),
-        State(
-            "sensor.enyaq_battery_level", "60", last_updated=tuesday
-        ),  # Tue: 15.4 kWh
-    ]
+    states = []
+    # 3 Mondays at 7.7 kWh and 3 Tuesdays at 15.4 kWh in the same hour
+    for w in range(3):
+        mon = monday - timedelta(weeks=w)
+        tue = tuesday - timedelta(weeks=w)
+        states += [
+            State(
+                "sensor.enyaq_battery_level",
+                "80",
+                last_updated=mon - timedelta(minutes=30),
+            ),
+            State("sensor.enyaq_battery_level", "70", last_updated=mon),
+            State(
+                "sensor.enyaq_battery_level",
+                "80",
+                last_updated=tue - timedelta(minutes=30),
+            ),
+            State("sensor.enyaq_battery_level", "60", last_updated=tue),
+        ]
     with patch(
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
@@ -226,9 +229,41 @@ async def test_backfill_blends_specific_and_daytype(hass: HomeAssistant) -> None
 
     buckets = hass.states.get(SENSOR).attributes["buckets"]
     monday_bucket = buckets[f"0-{h}"]
-    daytype_avg = (7.7 + 15.4) / 2  # workday hourly profile for that hour
-    expected = 0.5 * 7.7 + 0.5 * daytype_avg
-    assert abs(monday_bucket["s"] / monday_bucket["w"] - expected) < 0.01
+    # Monday has 3 samples: keeps its own value, not blended
+    assert monday_bucket["w"] == 3.0
+    assert abs(monday_bucket["s"] / monday_bucket["w"] - 7.7) < 0.01
+    # Wednesday has no own samples: filled from workday day-type profile
+    wednesday_bucket = buckets[f"2-{h}"]
+    daytype_avg = (7.7 + 15.4) / 2
+    assert abs(wednesday_bucket["s"] / wednesday_bucket["w"] - daytype_avg) < 0.01
+    assert wednesday_bucket["w"] == 0.5
+
+
+async def test_backfill_min_samples_threshold(hass: HomeAssistant) -> None:
+    """A weekday-hour with fewer than MIN_SAMPLES falls back to day-type."""
+    from homeassistant.core import State
+
+    hour_start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    monday = hour_start
+    while monday.weekday() != 0:
+        monday += timedelta(days=1)
+    h = monday.hour
+    states = [
+        State(
+            "sensor.enyaq_battery_level",
+            "80",
+            last_updated=monday - timedelta(minutes=30),
+        ),
+        State("sensor.enyaq_battery_level", "70", last_updated=monday),  # only 1 sample
+    ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
+    ):
+        await _setup(hass)
+
+    bucket = hass.states.get(SENSOR).attributes["buckets"][f"0-{h}"]
+    assert bucket["w"] == 0.5  # day-type fill, not the single sample
 
 
 async def test_backfill_max_is_clamped_too(hass: HomeAssistant) -> None:

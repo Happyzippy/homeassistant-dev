@@ -21,10 +21,11 @@ LAMBDA_PER_WEEK = 0.5**0.25  # ≈ 0.841
 # How far back to backfill buckets from sensor history on first run
 HISTORY_BACKFILL = timedelta(weeks=8)
 
+# Minimum samples for a (weekday, hour) bucket to count as real data;
+# below this the day-type hourly profile fills the bucket instead.
+MIN_SAMPLES = 3
+
 # Sanity clamp for a single hour's usage kWh. Charging (negative SOC delta) is
 # not usage, so it is clamped to 0; the upper bound filters SOC glitches.
 MIN_HOURLY_KWH = 0.0
 MAX_HOURLY_KWH = 60.0
-
-# Backfill blend between the specific weekday profile and the day-type profile
-BACKFILL_BLEND = 0.5
