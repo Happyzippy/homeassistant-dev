@@ -1,13 +1,13 @@
 """Tests for the EV Flow usage forecast sensor."""
 
 from datetime import timedelta
+from unittest.mock import AsyncMock, patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
-    async_wait_recording_done,
 )
 
 from custom_components.evflow.const import (
@@ -66,15 +66,22 @@ async def test_hourly_usage_recorded_in_bucket(hass: HomeAssistant) -> None:
 
 async def test_backfill_from_history(hass: HomeAssistant) -> None:
     """Buckets are seeded from the battery sensor's recorder history."""
-    # Record two SOC states an hour apart before the entry is set up
-    hass.states.async_set("sensor.enyaq_battery_level", "80")
-    await hass.async_block_till_done()
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=1))
-    hass.states.async_set("sensor.enyaq_battery_level", "70")
-    await hass.async_block_till_done()
-    await async_wait_recording_done(hass)
+    from homeassistant.core import State
 
-    await _setup(hass)
+    now = dt_util.utcnow()
+    states = [
+        State(
+            "sensor.enyaq_battery_level", "80", last_updated=now - timedelta(hours=2)
+        ),
+        State(
+            "sensor.enyaq_battery_level", "70", last_updated=now - timedelta(hours=1)
+        ),
+    ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=AsyncMock(return_value={"sensor.enyaq_battery_level": states}),
+    ):
+        await _setup(hass)
 
     sums = _bucket_sums(hass)
     assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
