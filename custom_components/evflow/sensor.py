@@ -1,0 +1,142 @@
+"""Sensor platform for EV Flow — hourly usage forecast for a future scheduler."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from homeassistant.components.sensor import SensorEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_change,
+)
+from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    BATTERY_CAPACITY_KWH,
+    CONF_BATTERY_SENSOR,
+    FORECAST_HOURS,
+    LAMBDA_PER_WEEK,
+)
+
+
+def _bucket_key(t: datetime) -> str:
+    """Bucket for the hour containing t: '<weekday>-<hour>'."""
+    return f"{t.weekday()}-{t.hour}"
+
+
+class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
+    """Hourly usage forecast over a 7-day lookahead.
+
+    Tracks the configured SOC sensor, converts hourly SOC deltas to kWh, and
+    keeps per-(weekday, hour) running statistics with a 4-week half-life
+    forgetting factor. State is the expected kWh for the current hour;
+    attributes carry the full 168-hour forecast (avg and decayed max).
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Usage forecast"
+    _attr_icon = "mdi:chart-line"
+    _attr_native_unit_of_measurement = "kWh"
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self._hass = hass
+        self._battery_sensor = entry.data[CONF_BATTERY_SENSOR]
+        self._attr_unique_id = f"{entry.entry_id}_usage_forecast"
+        # bucket key -> {"s": sum, "w": weight, "M": max, "t": iso}
+        self._buckets: dict[str, dict] = {}
+        self._pending_kwh = 0.0
+        self._prev_soc: float | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Restore buckets, then track SOC changes and hourly finalization."""
+        last = await self.async_get_last_state()
+        if last is not None:
+            for key, b in (last.attributes.get("buckets") or {}).items():
+                self._buckets[key] = b
+
+        state = self._hass.states.get(self._battery_sensor)
+        if state is not None and state.state not in ("unknown", "unavailable"):
+            self._prev_soc = float(state.state)
+
+        self.async_on_remove(
+            async_track_state_change_event(
+                self._hass, [self._battery_sensor], self._on_soc_change
+            )
+        )
+        self.async_on_remove(
+            async_track_time_change(self._hass, self._on_hour, minute=0, second=0)
+        )
+        self._refresh()
+
+    @callback
+    def _on_soc_change(self, event: Event) -> None:
+        """Accumulate kWh drawn since the previous sample into the pending hour."""
+        new_state = event.data.get("new_state")
+        if new_state is None or new_state.state in ("unknown", "unavailable"):
+            return
+        soc = float(new_state.state)
+        if self._prev_soc is not None:
+            self._pending_kwh += (self._prev_soc - soc) / 100 * BATTERY_CAPACITY_KWH
+        self._prev_soc = soc
+
+    @callback
+    def _on_hour(self, now: datetime) -> None:
+        """Finalize the hour that just ended into its bucket."""
+        ended = now - timedelta(hours=1)
+        if self._pending_kwh != 0.0 or self._buckets:
+            self._record(_bucket_key(ended), self._pending_kwh, now)
+        self._pending_kwh = 0.0
+        self._refresh()
+        self.async_write_ha_state()
+
+    def _record(self, key: str, x: float, now: datetime) -> None:
+        """Update one bucket with a new sample, decaying old state by age."""
+        b = self._buckets.get(key)
+        if b is None:
+            self._buckets[key] = {"s": x, "w": 1.0, "M": x, "t": now.isoformat()}
+            return
+        age_weeks = (now - datetime.fromisoformat(b["t"])).total_seconds() / (7 * 86400)
+        decay = LAMBDA_PER_WEEK**age_weeks
+        b["s"] = b["s"] * decay + x
+        b["w"] = b["w"] * decay + 1.0
+        b["M"] = max(b["M"] * decay, x)
+        b["t"] = now.isoformat()
+
+    def _refresh(self) -> None:
+        """Compute state and forecast attributes from current buckets."""
+        start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        avg: list[float] = []
+        mx: list[float] = []
+        for i in range(FORECAST_HOURS):
+            b = self._buckets.get(_bucket_key(start + timedelta(hours=i)))
+            if b and b["w"] > 0:
+                avg.append(round(b["s"] / b["w"], 2))
+                mx.append(round(b["M"], 2))
+            else:
+                avg.append(0.0)
+                mx.append(0.0)
+        current = self._buckets.get(_bucket_key(start))
+        self._attr_native_value = (
+            round(current["s"] / current["w"], 2)
+            if current and current["w"] > 0
+            else 0.0
+        )
+        self._attr_extra_state_attributes = {
+            "forecast_start": start.isoformat(),
+            "forecast_avg": avg,
+            "forecast_max": mx,
+            "buckets": self._buckets,
+        }
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up the EV Flow usage forecast sensor."""
+    async_add_entities([EvFlowUsageForecastSensor(hass, entry)])

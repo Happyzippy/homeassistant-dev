@@ -1,0 +1,82 @@
+"""Tests for the EV Flow usage forecast sensor."""
+
+from datetime import timedelta
+
+from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
+
+from custom_components.evflow.const import (
+    BATTERY_CAPACITY_KWH,
+    CONF_BATTERY_SENSOR,
+    CONF_PRICE_SENSOR,
+    DOMAIN,
+    FORECAST_HOURS,
+)
+
+ENTRY_DATA = {
+    CONF_BATTERY_SENSOR: "sensor.enyaq_battery_level",
+    CONF_PRICE_SENSOR: "sensor.energi_data_service",
+}
+SENSOR = "sensor.usage_forecast"
+
+
+async def _setup(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+def _bucket_sums(hass: HomeAssistant) -> list[float]:
+    state = hass.states.get(SENSOR)
+    return [b["s"] for b in state.attributes["buckets"].values()]
+
+
+async def test_forecast_sensor_created(hass: HomeAssistant) -> None:
+    """Sensor exists with 168-point forecast attributes."""
+    await _setup(hass)
+    state = hass.states.get(SENSOR)
+    assert state is not None
+    assert state.attributes["unit_of_measurement"] == "kWh"
+    assert len(state.attributes["forecast_avg"]) == FORECAST_HOURS
+    assert len(state.attributes["forecast_max"]) == FORECAST_HOURS
+
+
+async def test_hourly_usage_recorded_in_bucket(hass: HomeAssistant) -> None:
+    """A 10% SOC drop within an hour records 10% of capacity as kWh."""
+    await _setup(hass)
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+
+    # Cross an hour boundary so the pending kWh is finalized into a bucket
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    sums = _bucket_sums(hass)
+    assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+
+
+async def test_forgetting_factor_decays_old_samples(hass: HomeAssistant) -> None:
+    """A sample from 8 weeks ago weighs half as much (4-week half-life)."""
+    await _setup(hass)
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    # Same bucket 8 weeks later: first sample's weight should be ~0.25
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(weeks=8, minutes=65))
+    await hass.async_block_till_done()
+
+    state = hass.states.get(SENSOR)
+    for b in state.attributes["buckets"].values():
+        assert b["w"] < 1.5  # 1.0 decayed to ~0.25 plus the empty interval sample
