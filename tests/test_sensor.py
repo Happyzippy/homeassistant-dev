@@ -1,6 +1,6 @@
 """Tests for the EV Flow usage forecast sensor."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
@@ -129,6 +129,48 @@ async def test_charging_is_not_counted_as_usage(hass: HomeAssistant) -> None:
     sums = _bucket_sums(hass)
     assert all(MIN_HOURLY_KWH <= s <= MAX_HOURLY_KWH for s in sums)
     assert all(s >= 0 for s in sums)
+
+
+async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> None:
+    """Multiple SOC steps within one hour form a single hourly sample."""
+    from homeassistant.core import State
+
+    now = dt_util.utcnow()
+    states = [
+        State(
+            "sensor.enyaq_battery_level", "80", last_updated=now - timedelta(minutes=50)
+        ),
+        State(
+            "sensor.enyaq_battery_level", "75", last_updated=now - timedelta(minutes=40)
+        ),
+        State(
+            "sensor.enyaq_battery_level", "70", last_updated=now - timedelta(minutes=30)
+        ),
+    ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
+    ):
+        await _setup(hass)
+
+    state = hass.states.get(SENSOR)
+    buckets = state.attributes["buckets"]
+    # One bucket, one sample: 10% total = 7.7 kWh, max == the full hour, not 3.85
+    assert len(buckets) == 1
+    b = next(iter(buckets.values()))
+    assert abs(b["s"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+    assert b["w"] == 1.0
+    assert abs(b["M"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+
+
+async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
+    """Local-time and UTC timestamps for the same instant share a bucket."""
+
+    from custom_components.evflow.sensor import _bucket_key
+
+    utc = datetime(2026, 12, 14, 8, 30, tzinfo=UTC)  # a Monday 08:30 UTC
+    local = utc.astimezone(dt_util.get_time_zone("Europe/Copenhagen"))
+    assert _bucket_key(utc) == _bucket_key(local) == "0-8"
 
 
 async def test_forgetting_factor_decays_old_samples(hass: HomeAssistant) -> None:

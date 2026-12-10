@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
@@ -31,7 +31,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _bucket_key(t: datetime) -> str:
-    """Bucket for the hour containing t: '<weekday>-<hour>'."""
+    """Bucket for the hour containing t: '<weekday>-<hour>' in UTC."""
+    if t.tzinfo is not None:
+        t = t.astimezone(UTC)
     return f"{t.weekday()}-{t.hour}"
 
 
@@ -115,13 +117,22 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             ),
             key=lambda s: s.last_updated,
         )
+        # Aggregate SOC deltas per hour bucket first: one sample per hour,
+        # so avg/max reflect true hourly usage, not individual SOC steps.
+        hourly: dict[str, float] = {}
+        latest: dict[str, datetime] = {}
         prev: float | None = None
         for s in states:
             soc = float(s.state)
             if prev is not None:
-                kwh = (prev - soc) / 100 * BATTERY_CAPACITY_KWH
-                self._record(_bucket_key(s.last_updated), kwh, s.last_updated)
+                key = _bucket_key(s.last_updated)
+                hourly[key] = (
+                    hourly.get(key, 0.0) + (prev - soc) / 100 * BATTERY_CAPACITY_KWH
+                )
+                latest[key] = s.last_updated
             prev = soc
+        for key, kwh in hourly.items():
+            self._record(key, kwh, latest[key])
         if states:
             self._prev_soc = float(states[-1].state)
 
