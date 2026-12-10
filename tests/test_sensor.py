@@ -163,6 +163,53 @@ async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> No
     assert abs(b["M"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
 
 
+async def test_sparse_history_falls_back_to_global_avg(hass: HomeAssistant) -> None:
+    """With little history, empty buckets use the global average, not 0."""
+    await _setup(hass)
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    state = hass.states.get(SENSOR)
+    avg = state.attributes["forecast_avg"]
+    expected = round(0.10 * BATTERY_CAPACITY_KWH, 2)
+    # Bucket with data shows the real value; all others show the global avg
+    assert expected in avg
+    assert all(v == expected for v in avg)
+
+
+async def test_weekday_falls_back_to_daytype_avg(hass: HomeAssistant) -> None:
+    """A workday bucket with no data falls back to the workday average."""
+    from homeassistant.core import State
+
+    # One workday (Monday) sample, no weekend data at all
+    monday = dt_util.utcnow()
+    while monday.weekday() != 0:
+        monday += timedelta(days=1)
+    states = [
+        State(
+            "sensor.enyaq_battery_level",
+            "80",
+            last_updated=monday - timedelta(minutes=30),
+        ),
+        State("sensor.enyaq_battery_level", "70", last_updated=monday),
+    ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
+    ):
+        await _setup(hass)
+
+    state = hass.states.get(SENSOR)
+    avg = state.attributes["forecast_avg"]
+    expected = round(0.10 * BATTERY_CAPACITY_KWH, 2)
+    # Tuesday (also a workday) should inherit Monday's value via day-type fallback
+    assert expected in avg
+
+
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 

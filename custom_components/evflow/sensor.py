@@ -174,16 +174,37 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
     def _refresh(self) -> None:
         """Compute state and forecast attributes from current buckets."""
         start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+
+        # Fallback chain for sparse data: per-weekday bucket -> workday/weekend
+        # average -> global average, so little history still yields a forecast.
+        def _daytype_avg(weekend: bool) -> float:
+            s = w = 0.0
+            for key, b in self._buckets.items():
+                wd = int(key.split("-")[0])
+                if (wd >= 5) == weekend:
+                    s += b["s"]
+                    w += b["w"]
+            return s / w if w > 0 else 0.0
+
+        workday_avg = _daytype_avg(False)
+        weekend_avg = _daytype_avg(True)
+        total_s = sum(b["s"] for b in self._buckets.values())
+        total_w = sum(b["w"] for b in self._buckets.values())
+        global_avg = total_s / total_w if total_w > 0 else 0.0
         avg: list[float] = []
         mx: list[float] = []
         for i in range(FORECAST_HOURS):
-            b = self._buckets.get(_bucket_key(start + timedelta(hours=i)))
+            t = start + timedelta(hours=i)
+            b = self._buckets.get(_bucket_key(t))
             if b and b["w"] > 0:
                 avg.append(round(b["s"] / b["w"], 2))
                 mx.append(round(b["M"], 2))
             else:
-                avg.append(0.0)
-                mx.append(0.0)
+                fallback = weekend_avg if t.weekday() >= 5 else workday_avg
+                if fallback == 0.0:
+                    fallback = global_avg
+                avg.append(round(fallback, 2))
+                mx.append(round(fallback, 2))
         current = self._buckets.get(_bucket_key(start))
         self._attr_native_value = (
             round(current["s"] / current["w"], 2)
