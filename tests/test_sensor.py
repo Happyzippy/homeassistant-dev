@@ -16,6 +16,8 @@ from custom_components.evflow.const import (
     CONF_PRICE_SENSOR,
     DOMAIN,
     FORECAST_HOURS,
+    MAX_HOURLY_KWH,
+    MIN_HOURLY_KWH,
 )
 
 ENTRY_DATA = {
@@ -111,6 +113,22 @@ async def test_backfill_service(hass: HomeAssistant) -> None:
 
     sums = _bucket_sums(hass)
     assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+
+
+async def test_charging_is_not_counted_as_usage(hass: HomeAssistant) -> None:
+    """A SOC increase (charging) records 0 usage, not a negative value."""
+    await _setup(hass)
+    hass.states.async_set("sensor.enyaq_battery_level", "10")
+    await hass.async_block_till_done()
+    # 10% -> 90% in one hour is charging, not usage
+    hass.states.async_set("sensor.enyaq_battery_level", "90")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    sums = _bucket_sums(hass)
+    assert all(MIN_HOURLY_KWH <= s <= MAX_HOURLY_KWH for s in sums)
+    assert all(s >= 0 for s in sums)
 
 
 async def test_forgetting_factor_decays_old_samples(hass: HomeAssistant) -> None:

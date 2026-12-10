@@ -1,0 +1,5 @@
+backfill:
+  name: Backfill usage forecast
+  description: >-
+    Clear the learned hourly usage buckets and re-seed them from the
+    configured battery sensor's recorder history (8 weeks).

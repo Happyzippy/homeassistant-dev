@@ -23,6 +23,8 @@ from .const import (
     FORECAST_HOURS,
     HISTORY_BACKFILL,
     LAMBDA_PER_WEEK,
+    MAX_HOURLY_KWH,
+    MIN_HOURLY_KWH,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -146,6 +148,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
 
     def _record(self, key: str, x: float, now: datetime) -> None:
         """Update one bucket with a new sample, decaying old state by age."""
+        x = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, x))
         b = self._buckets.get(key)
         if b is None:
             self._buckets[key] = {"s": x, "w": 1.0, "M": x, "t": now.isoformat()}
