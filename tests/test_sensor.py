@@ -1,7 +1,7 @@
 """Tests for the EV Flow usage forecast sensor."""
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -79,7 +79,7 @@ async def test_backfill_from_history(hass: HomeAssistant) -> None:
     ]
     with patch(
         "homeassistant.components.recorder.history.state_changes_during_period",
-        new=AsyncMock(return_value={"sensor.enyaq_battery_level": states}),
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
         await _setup(hass)
 
@@ -105,7 +105,7 @@ async def test_backfill_service(hass: HomeAssistant) -> None:
     ]
     with patch(
         "homeassistant.components.recorder.history.state_changes_during_period",
-        new=AsyncMock(return_value={"sensor.enyaq_battery_level": states}),
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
         await hass.services.async_call(DOMAIN, "backfill", {}, blocking=True)
 

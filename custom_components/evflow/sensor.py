@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 
 from homeassistant.components.sensor import SensorEntity
@@ -23,6 +24,8 @@ from .const import (
     HISTORY_BACKFILL,
     LAMBDA_PER_WEEK,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _bucket_key(t: datetime) -> str:
@@ -92,10 +95,15 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
 
         start = dt_util.utcnow() - HISTORY_BACKFILL
         try:
-            result = await state_changes_during_period(
-                self._hass, start, entity_id=self._battery_sensor
+            result = await self._hass.async_add_executor_job(
+                state_changes_during_period,
+                self._hass,
+                start,
+                None,
+                self._battery_sensor,
             )
-        except Exception:
+        except Exception as err:  # recorder not running / no history
+            _LOGGER.warning("Backfill failed for %s: %s", self._battery_sensor, err)
             return
         states = sorted(
             (
