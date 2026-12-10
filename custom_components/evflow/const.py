@@ -1,5 +1,7 @@
 """Constants for EV Flow."""
 
+from datetime import timedelta
+
 DOMAIN = "evflow"
 
 # Config entry keys
@@ -15,3 +17,6 @@ FORECAST_HOURS = 168
 # Forgetting factor: 4-week half-life. A sample's weight decays as
 # LAMBDA_PER_WEEK ^ age_in_weeks.
 LAMBDA_PER_WEEK = 0.5**0.25  # ≈ 0.841
+
+# How far back to backfill buckets from sensor history on first run
+HISTORY_BACKFILL = timedelta(weeks=8)

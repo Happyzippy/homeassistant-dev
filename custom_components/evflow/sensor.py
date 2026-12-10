@@ -19,6 +19,7 @@ from .const import (
     BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
     FORECAST_HOURS,
+    HISTORY_BACKFILL,
     LAMBDA_PER_WEEK,
 )
 
@@ -52,7 +53,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._prev_soc: float | None = None
 
     async def async_added_to_hass(self) -> None:
-        """Restore buckets, then track SOC changes and hourly finalization."""
+        """Restore buckets, backfill from history if empty, then track SOC."""
         last = await self.async_get_last_state()
         if last is not None:
             for key, b in (last.attributes.get("buckets") or {}).items():
@@ -61,6 +62,9 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         state = self._hass.states.get(self._battery_sensor)
         if state is not None and state.state not in ("unknown", "unavailable"):
             self._prev_soc = float(state.state)
+
+        if not self._buckets:
+            await self._backfill_from_history()
 
         self.async_on_remove(
             async_track_state_change_event(
@@ -71,6 +75,37 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             async_track_time_change(self._hass, self._on_hour, minute=0, second=0)
         )
         self._refresh()
+
+    async def _backfill_from_history(self) -> None:
+        """Seed buckets from recorder history of the battery sensor."""
+        from homeassistant.components.recorder.history import (
+            state_changes_during_period,
+        )
+
+        start = dt_util.utcnow() - HISTORY_BACKFILL
+        try:
+            result = await state_changes_during_period(
+                self._hass, start, entity_id=self._battery_sensor
+            )
+        except Exception:
+            return
+        states = sorted(
+            (
+                s
+                for s in result.get(self._battery_sensor, [])
+                if s.state not in ("unknown", "unavailable")
+            ),
+            key=lambda s: s.last_updated,
+        )
+        prev: float | None = None
+        for s in states:
+            soc = float(s.state)
+            if prev is not None:
+                kwh = (prev - soc) / 100 * BATTERY_CAPACITY_KWH
+                self._record(_bucket_key(s.last_updated), kwh, s.last_updated)
+            prev = soc
+        if states:
+            self._prev_soc = float(states[-1].state)
 
     @callback
     def _on_soc_change(self, event: Event) -> None:

@@ -7,6 +7,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
+    async_wait_recording_done,
 )
 
 from custom_components.evflow.const import (
@@ -58,6 +59,22 @@ async def test_hourly_usage_recorded_in_bucket(hass: HomeAssistant) -> None:
     # Cross an hour boundary so the pending kWh is finalized into a bucket
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
     await hass.async_block_till_done()
+
+    sums = _bucket_sums(hass)
+    assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+
+
+async def test_backfill_from_history(hass: HomeAssistant) -> None:
+    """Buckets are seeded from the battery sensor's recorder history."""
+    # Record two SOC states an hour apart before the entry is set up
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=1))
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+
+    await _setup(hass)
 
     sums = _bucket_sums(hass)
     assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
