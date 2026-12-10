@@ -169,8 +169,9 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
                     m = max(dt_vals)
                     w = 0.5  # day-type-only evidence, lighter weight
                     t = dt_util.utcnow()
+                blended = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, blended))
                 self._buckets[k1] = {
-                    "s": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, blended)),
+                    "s": blended * w,
                     "w": w,
                     "M": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, m)),
                     "t": t.isoformat(),

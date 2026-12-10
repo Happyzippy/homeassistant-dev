@@ -135,16 +135,22 @@ async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> No
     """Multiple SOC steps within one hour form a single hourly sample."""
     from homeassistant.core import State
 
-    now = dt_util.utcnow()
+    hour_start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
     states = [
         State(
-            "sensor.enyaq_battery_level", "80", last_updated=now - timedelta(minutes=50)
+            "sensor.enyaq_battery_level",
+            "80",
+            last_updated=hour_start + timedelta(minutes=10),
         ),
         State(
-            "sensor.enyaq_battery_level", "75", last_updated=now - timedelta(minutes=40)
+            "sensor.enyaq_battery_level",
+            "75",
+            last_updated=hour_start + timedelta(minutes=20),
         ),
         State(
-            "sensor.enyaq_battery_level", "70", last_updated=now - timedelta(minutes=30)
+            "sensor.enyaq_battery_level",
+            "70",
+            last_updated=hour_start + timedelta(minutes=30),
         ),
     ]
     with patch(
@@ -155,8 +161,8 @@ async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> No
 
     state = hass.states.get(SENSOR)
     buckets = state.attributes["buckets"]
-    # Single Monday sample bleeds to all 5 workdays at that hour
-    h = (now - timedelta(minutes=50)).hour
+    # Single sample bleeds to all 5 workdays at that hour
+    h = hour_start.hour
     workday_buckets = [
         b
         for k, b in buckets.items()
