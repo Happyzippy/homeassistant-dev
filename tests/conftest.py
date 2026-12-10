@@ -1,5 +1,6 @@
 """Test fixtures for EV Flow."""
 
+import pytest
 import pytest_socket
 
 pytest_plugins = "pytest_homeassistant_custom_component"
@@ -9,9 +10,6 @@ pytest_plugins = "pytest_homeassistant_custom_component"
 # has no AF_UNIX, so the harness's unix-socket exemption can't apply.
 # Neutralize the block — our tests don't need network isolation.
 pytest_socket.disable_socket = lambda *a, **kw: None
-
-
-import pytest
 
 
 @pytest.fixture(autouse=True)

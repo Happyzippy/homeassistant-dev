@@ -1,0 +1,17 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "EV Flow setup",
+        "description": "Select your car battery sensor and electricity price sensor.",
+        "data": {
+          "battery_sensor": "Car battery sensor (%)",
+          "price_sensor": "Electricity price sensor"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This car is already configured."
+    }
+  }
+}
