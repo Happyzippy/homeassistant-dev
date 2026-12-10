@@ -133,9 +133,9 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             soc = float(s.state)
             if prev is not None:
                 t = s.last_updated.replace(minute=0, second=0, microsecond=0)
-                hourly[t] = (
-                    hourly.get(t, 0.0) + (prev - soc) / 100 * BATTERY_CAPACITY_KWH
-                )
+                kwh = (prev - soc) / 100 * BATTERY_CAPACITY_KWH
+                kwh = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, kwh))
+                hourly[t] = hourly.get(t, 0.0) + kwh
             prev = soc
         # Collect the two bucket sets, then blend each (weekday, hour) sample
         # with the day-type hourly profile using a constant weight.
@@ -158,7 +158,9 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             self._buckets[k1] = {
                 "s": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, blended)),
                 "w": float(len(vals)),
-                "M": max(max(vals), max(dt_vals)),
+                "M": max(
+                    MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, max(max(vals), max(dt_vals)))
+                ),
                 "t": latest[k1].isoformat(),
             }
         if states:

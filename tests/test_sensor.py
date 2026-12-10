@@ -220,6 +220,30 @@ async def test_backfill_blends_specific_and_daytype(hass: HomeAssistant) -> None
     assert abs(monday_bucket["s"] / monday_bucket["w"] - expected) < 0.01
 
 
+async def test_backfill_max_is_clamped_too(hass: HomeAssistant) -> None:
+    """forecast_max never goes negative even if history contains charging jumps."""
+    from homeassistant.core import State
+
+    now = dt_util.utcnow()
+    states = [
+        State(
+            "sensor.enyaq_battery_level", "20", last_updated=now - timedelta(minutes=50)
+        ),
+        State(
+            "sensor.enyaq_battery_level", "90", last_updated=now - timedelta(minutes=40)
+        ),
+    ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
+    ):
+        await _setup(hass)
+
+    state = hass.states.get(SENSOR)
+    assert all(v >= 0 for v in state.attributes["forecast_max"])
+    assert all(v >= 0 for v in state.attributes["forecast_avg"])
+
+
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 
