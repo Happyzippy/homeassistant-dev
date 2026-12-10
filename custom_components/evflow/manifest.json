@@ -1,0 +1,12 @@
+{
+  "domain": "evflow",
+  "name": "EV Flow",
+  "codeowners": ["@emtyg"],
+  "config_flow": true,
+  "documentation": "https://github.com/emtyg/homeassistant-dev",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/emtyg/homeassistant-dev/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
