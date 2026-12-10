@@ -176,26 +176,36 @@ async def test_sparse_history_falls_back_to_global_avg(hass: HomeAssistant) -> N
     state = hass.states.get(SENSOR)
     avg = state.attributes["forecast_avg"]
     expected = round(0.10 * BATTERY_CAPACITY_KWH, 2)
-    # Bucket with data shows the real value; all others show the global avg
+    # Workday hours blend to the sample value; weekend hours stay 0
     assert expected in avg
-    assert all(v == expected for v in avg)
+    assert 0.0 in avg
 
 
-async def test_weekday_falls_back_to_daytype_avg(hass: HomeAssistant) -> None:
-    """A workday bucket with no data falls back to the workday average."""
+async def test_backfill_blends_specific_and_daytype(hass: HomeAssistant) -> None:
+    """Backfill blends each weekday-hour with the day-type hourly profile (0.5)."""
     from homeassistant.core import State
 
-    # One workday (Monday) sample, no weekend data at all
-    monday = dt_util.utcnow()
+    base = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    monday = base
     while monday.weekday() != 0:
         monday += timedelta(days=1)
+    tuesday = monday + timedelta(days=1)
+    h = monday.hour
     states = [
         State(
             "sensor.enyaq_battery_level",
             "80",
             last_updated=monday - timedelta(minutes=30),
         ),
-        State("sensor.enyaq_battery_level", "70", last_updated=monday),
+        State("sensor.enyaq_battery_level", "70", last_updated=monday),  # Mon: 7.7 kWh
+        State(
+            "sensor.enyaq_battery_level",
+            "80",
+            last_updated=tuesday - timedelta(minutes=30),
+        ),
+        State(
+            "sensor.enyaq_battery_level", "60", last_updated=tuesday
+        ),  # Tue: 15.4 kWh
     ]
     with patch(
         "homeassistant.components.recorder.history.state_changes_during_period",
@@ -203,11 +213,11 @@ async def test_weekday_falls_back_to_daytype_avg(hass: HomeAssistant) -> None:
     ):
         await _setup(hass)
 
-    state = hass.states.get(SENSOR)
-    avg = state.attributes["forecast_avg"]
-    expected = round(0.10 * BATTERY_CAPACITY_KWH, 2)
-    # Tuesday (also a workday) should inherit Monday's value via day-type fallback
-    assert expected in avg
+    buckets = hass.states.get(SENSOR).attributes["buckets"]
+    monday_bucket = buckets[f"0-{h}"]
+    daytype_avg = (7.7 + 15.4) / 2  # workday hourly profile for that hour
+    expected = 0.5 * 7.7 + 0.5 * daytype_avg
+    assert abs(monday_bucket["s"] / monday_bucket["w"] - expected) < 0.01
 
 
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:

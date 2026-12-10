@@ -17,6 +17,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    BACKFILL_BLEND,
     BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
     DOMAIN,
@@ -31,10 +32,17 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _bucket_key(t: datetime) -> str:
-    """Bucket for the hour containing t: '<weekday>-<hour>' in UTC."""
+    """Specific bucket for the hour containing t: '<weekday>-<hour>' in UTC."""
     if t.tzinfo is not None:
         t = t.astimezone(UTC)
     return f"{t.weekday()}-{t.hour}"
+
+
+def _daytype_key(t: datetime) -> str:
+    """Day-type bucket for the hour containing t: 'w-<hour>' or 'e-<hour>'."""
+    if t.tzinfo is not None:
+        t = t.astimezone(UTC)
+    return f"{'e' if t.weekday() >= 5 else 'w'}-{t.hour}"
 
 
 class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
@@ -117,22 +125,42 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             ),
             key=lambda s: s.last_updated,
         )
-        # Aggregate SOC deltas per hour bucket first: one sample per hour,
-        # so avg/max reflect true hourly usage, not individual SOC steps.
-        hourly: dict[str, float] = {}
-        latest: dict[str, datetime] = {}
+        # Aggregate SOC deltas per hour first: one sample per hour, so
+        # avg/max reflect true hourly usage, not individual SOC steps.
+        hourly: dict[datetime, float] = {}
         prev: float | None = None
         for s in states:
             soc = float(s.state)
             if prev is not None:
-                key = _bucket_key(s.last_updated)
-                hourly[key] = (
-                    hourly.get(key, 0.0) + (prev - soc) / 100 * BATTERY_CAPACITY_KWH
+                t = s.last_updated.replace(minute=0, second=0, microsecond=0)
+                hourly[t] = (
+                    hourly.get(t, 0.0) + (prev - soc) / 100 * BATTERY_CAPACITY_KWH
                 )
-                latest[key] = s.last_updated
             prev = soc
-        for key, kwh in hourly.items():
-            self._record(key, kwh, latest[key])
+        # Collect the two bucket sets, then blend each (weekday, hour) sample
+        # with the day-type hourly profile using a constant weight.
+        specific: dict[str, list[float]] = {}
+        daytype: dict[str, list[float]] = {}
+        pair: dict[str, str] = {}
+        latest: dict[str, datetime] = {}
+        for t, kwh in hourly.items():
+            k1, k2 = _bucket_key(t), _daytype_key(t)
+            specific.setdefault(k1, []).append(kwh)
+            daytype.setdefault(k2, []).append(kwh)
+            pair[k1] = k2
+            latest[k1] = t
+        for k1, vals in specific.items():
+            k2 = pair[k1]
+            dt_vals = daytype[k2]
+            spec_avg = sum(vals) / len(vals)
+            dt_avg = sum(dt_vals) / len(dt_vals)
+            blended = BACKFILL_BLEND * spec_avg + (1 - BACKFILL_BLEND) * dt_avg
+            self._buckets[k1] = {
+                "s": max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, blended)),
+                "w": float(len(vals)),
+                "M": max(max(vals), max(dt_vals)),
+                "t": latest[k1].isoformat(),
+            }
         if states:
             self._prev_soc = float(states[-1].state)
 
@@ -174,23 +202,6 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
     def _refresh(self) -> None:
         """Compute state and forecast attributes from current buckets."""
         start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
-
-        # Fallback chain for sparse data: per-weekday bucket -> workday/weekend
-        # average -> global average, so little history still yields a forecast.
-        def _daytype_avg(weekend: bool) -> float:
-            s = w = 0.0
-            for key, b in self._buckets.items():
-                wd = int(key.split("-")[0])
-                if (wd >= 5) == weekend:
-                    s += b["s"]
-                    w += b["w"]
-            return s / w if w > 0 else 0.0
-
-        workday_avg = _daytype_avg(False)
-        weekend_avg = _daytype_avg(True)
-        total_s = sum(b["s"] for b in self._buckets.values())
-        total_w = sum(b["w"] for b in self._buckets.values())
-        global_avg = total_s / total_w if total_w > 0 else 0.0
         avg: list[float] = []
         mx: list[float] = []
         for i in range(FORECAST_HOURS):
@@ -200,11 +211,8 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
                 avg.append(round(b["s"] / b["w"], 2))
                 mx.append(round(b["M"], 2))
             else:
-                fallback = weekend_avg if t.weekday() >= 5 else workday_avg
-                if fallback == 0.0:
-                    fallback = global_avg
-                avg.append(round(fallback, 2))
-                mx.append(round(fallback, 2))
+                avg.append(0.0)
+                mx.append(0.0)
         current = self._buckets.get(_bucket_key(start))
         self._attr_native_value = (
             round(current["s"] / current["w"], 2)

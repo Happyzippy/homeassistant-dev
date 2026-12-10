@@ -25,3 +25,6 @@ HISTORY_BACKFILL = timedelta(weeks=8)
 # not usage, so it is clamped to 0; the upper bound filters SOC glitches.
 MIN_HOURLY_KWH = 0.0
 MAX_HOURLY_KWH = 60.0
+
+# Backfill blend between the specific weekday profile and the day-type profile
+BACKFILL_BLEND = 0.5
