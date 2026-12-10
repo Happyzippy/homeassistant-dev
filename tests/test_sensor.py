@@ -87,6 +87,32 @@ async def test_backfill_from_history(hass: HomeAssistant) -> None:
     assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
 
 
+async def test_backfill_service(hass: HomeAssistant) -> None:
+    """The evflow.backfill service re-seeds buckets from history."""
+    from homeassistant.core import State
+
+    await _setup(hass)
+    assert hass.states.get(SENSOR).attributes["buckets"] == {}
+
+    now = dt_util.utcnow()
+    states = [
+        State(
+            "sensor.enyaq_battery_level", "80", last_updated=now - timedelta(hours=2)
+        ),
+        State(
+            "sensor.enyaq_battery_level", "70", last_updated=now - timedelta(hours=1)
+        ),
+    ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=AsyncMock(return_value={"sensor.enyaq_battery_level": states}),
+    ):
+        await hass.services.async_call(DOMAIN, "backfill", {}, blocking=True)
+
+    sums = _bucket_sums(hass)
+    assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+
+
 async def test_forgetting_factor_decays_old_samples(hass: HomeAssistant) -> None:
     """A sample from 8 weeks ago weighs half as much (4-week half-life)."""
     await _setup(hass)

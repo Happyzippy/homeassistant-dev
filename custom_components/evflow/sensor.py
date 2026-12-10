@@ -18,6 +18,7 @@ from homeassistant.util import dt as dt_util
 from .const import (
     BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
+    DOMAIN,
     FORECAST_HOURS,
     HISTORY_BACKFILL,
     LAMBDA_PER_WEEK,
@@ -75,6 +76,13 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             async_track_time_change(self._hass, self._on_hour, minute=0, second=0)
         )
         self._refresh()
+
+    async def async_backfill(self) -> None:
+        """Force a re-seed: clear buckets and backfill from history."""
+        self._buckets.clear()
+        await self._backfill_from_history()
+        self._refresh()
+        self.async_write_ha_state()
 
     async def _backfill_from_history(self) -> None:
         """Seed buckets from recorder history of the battery sensor."""
@@ -174,4 +182,6 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the EV Flow usage forecast sensor."""
-    async_add_entities([EvFlowUsageForecastSensor(hass, entry)])
+    sensor = EvFlowUsageForecastSensor(hass, entry)
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = sensor
+    async_add_entities([sensor])
