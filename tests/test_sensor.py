@@ -290,6 +290,165 @@ async def test_backfill_max_is_clamped_too(hass: HomeAssistant) -> None:
     assert all(v >= 0 for v in state.attributes["forecast_avg"])
 
 
+async def test_live_updates_anchor_day_total(hass: HomeAssistant) -> None:
+    """Crossing midnight records the day's total into day_totals."""
+    await _setup(hass)
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+
+    # Jump past midnight so the hour boundary closes the day
+    now = dt_util.utcnow()
+    tomorrow = (now + timedelta(days=1)).replace(
+        hour=0, minute=5, second=0, microsecond=0
+    )
+    async_fire_time_changed(hass, tomorrow)
+    await hass.async_block_till_done()
+
+    totals = hass.states.get(SENSOR).attributes["day_totals"]
+    wd = (now - timedelta(hours=1)).weekday()
+    assert str(wd) in totals
+    assert abs(totals[str(wd)] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+
+
+async def test_day_max_tracked(hass: HomeAssistant) -> None:
+    """day_max holds the worst observed daily total per weekday."""
+    from homeassistant.core import State
+
+    base = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    monday = base
+    while monday.weekday() != 0:
+        monday += timedelta(days=1)
+    states = []
+    # 3 Mondays: two at 7.7 kWh, one at 15.4 kWh (worst case)
+    for w, drop in enumerate([10, 10, 20]):
+        mon = monday - timedelta(weeks=w)
+        states += [
+            State(
+                "sensor.enyaq_battery_level",
+                "80",
+                last_updated=mon - timedelta(minutes=30),
+            ),
+            State("sensor.enyaq_battery_level", str(80 - drop), last_updated=mon),
+        ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
+    ):
+        await _setup(hass)
+
+    attrs = hass.states.get(SENSOR).attributes
+    assert abs(attrs["day_max"]["0"] - 0.20 * BATTERY_CAPACITY_KWH) < 0.01
+    assert abs(attrs["day_totals"]["0"] - (7.7 + 7.7 + 15.4) / 3) < 0.01
+
+
+async def test_forecast_day_sums_match_day_totals(hass: HomeAssistant) -> None:
+    """Each forecast day's avg sums to the weekday's day_totals anchor."""
+    from homeassistant.core import State
+
+    base = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    monday = base
+    while monday.weekday() != 0:
+        monday += timedelta(days=1)
+    states = []
+    for w in range(3):
+        mon = monday - timedelta(weeks=w)
+        states += [
+            State(
+                "sensor.enyaq_battery_level",
+                "80",
+                last_updated=mon - timedelta(minutes=30),
+            ),
+            State("sensor.enyaq_battery_level", "70", last_updated=mon),
+        ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
+    ):
+        await _setup(hass)
+
+    attrs = hass.states.get(SENSOR).attributes
+    start = attrs["forecast_start"]
+    # Find the forecast day that is a Monday and check its sum
+    from datetime import datetime as dt_cls
+
+    start_dt = dt_cls.fromisoformat(start)
+    for d in range(7):
+        day_dt = start_dt + timedelta(days=d)
+        if day_dt.weekday() == 0:
+            day_sum = sum(attrs["forecast_avg"][d * 24 : (d + 1) * 24])
+            assert abs(day_sum - attrs["day_totals"]["0"]) < 0.05
+            break
+
+
+async def test_three_mondays_update_rule_no_anchor(hass: HomeAssistant) -> None:
+    """Three Mondays, one trip each: 10 kWh @ 10:00, 10 @ 12:00, 12 @ 14:00.
+
+    Raw update rule only (no anchoring): each (weekday, hour) bucket holds a
+    single sample with w=1, so the bucket-derived Monday forecast sums to
+    32 kWh, while the decayed per-day average in day_totals is ~10.78 kWh.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    sensor = hass.data[DOMAIN][entry.entry_id]
+
+    # 2026-01-05, -12, -19 are consecutive Mondays
+    mondays = [
+        datetime(2026, 1, 5, tzinfo=UTC),
+        datetime(2026, 1, 12, tzinfo=UTC),
+        datetime(2026, 1, 19, tzinfo=UTC),
+    ]
+    trips = [(10, 10.0), (12, 10.0), (14, 12.0)]
+    for mon, (hour, kwh) in zip(mondays, trips):
+        # Hour boundary right after the trip hour finalizes the sample
+        sensor._record(f"0-{hour}", kwh, mon + timedelta(hours=hour + 1))
+        # Midnight UTC closes the day exactly one week after the previous one
+        sensor._record_day_total(0, kwh, mon + timedelta(days=1))
+        sensor._record_day_max(0, kwh, mon + timedelta(days=1))
+
+    # Each bucket saw exactly one sample: no decay applied, w = 1
+    for hour, kwh in [(10, 10.0), (12, 10.0), (14, 12.0)]:
+        b = sensor._buckets[f"0-{hour}"]
+        assert b["s"] == kwh
+        assert b["w"] == 1.0
+        assert b["M"] == kwh
+
+    # Decayed daily average over the three Mondays (one-week spacing):
+    # s = 10*lambda^2 + 10*lambda + 12, w = lambda^2 + lambda + 1
+    lam = 0.5**0.25
+    expected_s = 10 * lam**2 + 10 * lam + 12
+    expected_w = lam**2 + lam + 1
+    dt = sensor._day_totals[0]
+    assert abs(dt["s"] - expected_s) < 1e-9
+    assert abs(dt["w"] - expected_w) < 1e-9
+    assert abs(dt["s"] / dt["w"] - 10.78) < 0.01  # decayed Monday average
+
+    # Worst-case day: the 12 kWh Monday dominates the decayed max
+    assert sensor._day_max[0]["M"] == 12.0
+
+    # Raw (unanchored) Monday forecast from the buckets: 10 + 10 + 12
+    monday_avg = [0.0] * 24
+    for hour, kwh in [(10, 10.0), (12, 10.0), (14, 12.0)]:
+        b = sensor._buckets[f"0-{hour}"]
+        monday_avg[hour] = b["s"] / b["w"]
+    assert sum(monday_avg) == 32.0
+
+    # With anchoring applied (_refresh), that Monday day is rescaled to the
+    # decayed daily average instead
+    sensor._refresh()
+    attrs = sensor._attr_extra_state_attributes
+    start = datetime.fromisoformat(attrs["forecast_start"])
+    avg = attrs["forecast_avg"]
+    for d in range(7):
+        if (start + timedelta(days=d)).weekday() == 0:
+            day_sum = sum(avg[d * 24 : (d + 1) * 24])
+            assert abs(day_sum - dt["s"] / dt["w"]) < 0.15
+            break
+
+
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 

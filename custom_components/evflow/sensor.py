@@ -65,8 +65,10 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._attr_unique_id = f"{entry.entry_id}_usage_forecast"
         # bucket key -> {"s": sum, "w": weight, "M": max, "t": iso}
         self._buckets: dict[str, dict] = {}
-        self._day_totals: dict[int, float] = {}
+        self._day_totals: dict[int, dict] = {}  # weekday -> {"s","w","t"}
+        self._day_max: dict[int, dict] = {}  # weekday -> {"M","t"}
         self._pending_kwh = 0.0
+        self._day_kwh = 0.0
         self._prev_soc: float | None = None
 
     async def async_added_to_hass(self) -> None:
@@ -75,9 +77,20 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         if last is not None:
             for key, b in (last.attributes.get("buckets") or {}).items():
                 self._buckets[key] = b
-            self._day_totals = {
-                int(k): v for k, v in (last.attributes.get("day_totals") or {}).items()
-            }
+            raw_totals = last.attributes.get("day_totals") or {}
+            # Backwards/forwards compatible: plain floats or {"s","w","t"} dicts
+            for k, v in raw_totals.items():
+                self._day_totals[int(k)] = (
+                    v
+                    if isinstance(v, dict)
+                    else {"s": v, "w": 1.0, "t": dt_util.utcnow().isoformat()}
+                )
+            for k, v in (last.attributes.get("day_max") or {}).items():
+                self._day_max[int(k)] = (
+                    v
+                    if isinstance(v, dict)
+                    else {"M": v, "t": dt_util.utcnow().isoformat()}
+                )
 
         state = self._hass.states.get(self._battery_sensor)
         if state is not None and state.state not in ("unknown", "unavailable"):
@@ -152,21 +165,24 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             latest[_bucket_key(t)] = t
         # Per-weekday daily totals: independent of when in the day the
         # driving happened, so the day average stays stable.
-        daily: dict[int, list[float]] = {}
-        for t, kwh in hourly.items():
-            daily.setdefault(t.weekday(), []).append(0.0)
-        day_totals: dict[int, float] = {}
         per_day: dict[tuple[int, int], float] = {}
         for t, kwh in hourly.items():
             per_day[(t.weekday(), t.date())] = (
                 per_day.get((t.weekday(), t.date()), 0.0) + kwh
             )
+        daily: dict[int, list[float]] = {}
         for (wd, _d), total in per_day.items():
             daily.setdefault(wd, []).append(total)
         for wd, totals in daily.items():
             if totals:
-                day_totals[wd] = sum(totals) / len(totals)
-        self._day_totals = day_totals
+                now = dt_util.utcnow()
+                avg = sum(totals) / len(totals)
+                self._day_totals[wd] = {
+                    "s": avg * len(totals),
+                    "w": float(len(totals)),
+                    "t": now.isoformat(),
+                }
+                self._day_max[wd] = {"M": max(totals), "t": now.isoformat()}
         # Specific weekday buckets keep their own avg/max once they have
         # enough samples; below MIN_SAMPLES the day-type profile fills in.
         for k1, vals in specific.items():
@@ -215,13 +231,45 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
 
     @callback
     def _on_hour(self, now: datetime) -> None:
-        """Finalize the hour that just ended into its bucket."""
+        """Finalize the hour into its bucket; at midnight, anchor the day total."""
+        if now.tzinfo is not None:
+            now = now.astimezone(UTC)
         ended = now - timedelta(hours=1)
         if self._pending_kwh != 0.0 or self._buckets:
             self._record(_bucket_key(ended), self._pending_kwh, now)
+        self._day_kwh += self._pending_kwh
         self._pending_kwh = 0.0
+        if ended.date() != now.date():  # midnight UTC crossed: close the day
+            self._record_day_total(ended.weekday(), self._day_kwh, now)
+            self._record_day_max(ended.weekday(), self._day_kwh, now)
+            self._day_kwh = 0.0
         self._refresh()
         self.async_write_ha_state()
+
+    def _record_day_total(self, wd: int, total_kwh: float, now: datetime) -> None:
+        """Update the weekday's daily-total average with 4-week decay."""
+        x = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH * 24, total_kwh))
+        b = self._day_totals.get(wd)
+        if b is None:
+            self._day_totals[wd] = {"s": x, "w": 1.0, "t": now.isoformat()}
+            return
+        age_weeks = (now - datetime.fromisoformat(b["t"])).total_seconds() / (7 * 86400)
+        decay = LAMBDA_PER_WEEK**age_weeks
+        b["s"] = b["s"] * decay + x
+        b["w"] = b["w"] * decay + 1.0
+        b["t"] = now.isoformat()
+
+    def _record_day_max(self, wd: int, total_kwh: float, now: datetime) -> None:
+        """Update the weekday's worst-case daily total with 4-week decay."""
+        x = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH * 24, total_kwh))
+        b = self._day_max.get(wd)
+        if b is None:
+            self._day_max[wd] = {"M": x, "t": now.isoformat()}
+            return
+        age_weeks = (now - datetime.fromisoformat(b["t"])).total_seconds() / (7 * 86400)
+        decay = LAMBDA_PER_WEEK**age_weeks
+        b["M"] = max(b["M"] * decay, x)
+        b["t"] = now.isoformat()
 
     def _record(self, key: str, x: float, now: datetime) -> None:
         """Update one bucket with a new sample, decaying old state by age."""
@@ -251,6 +299,19 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             else:
                 avg.append(0.0)
                 mx.append(0.0)
+        # Anchor each forecast day's total to the weekday's observed daily
+        # average, so the hourly shape can shift without changing the day sum.
+        for d in range(7):
+            wd = (start + timedelta(days=d)).weekday()
+            dt = self._day_totals.get(wd)
+            if not dt or dt["w"] <= 0:
+                continue
+            target = dt["s"] / dt["w"]
+            day_sum = sum(avg[d * 24 : (d + 1) * 24])
+            if day_sum > 0:
+                scale = target / day_sum
+                for i in range(d * 24, (d + 1) * 24):
+                    avg[i] = round(avg[i] * scale, 2)
         current = self._buckets.get(_bucket_key(start))
         self._attr_native_value = (
             round(current["s"] / current["w"], 2)
@@ -261,7 +322,10 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             "forecast_start": start.isoformat(),
             "forecast_avg": avg,
             "forecast_max": mx,
-            "day_totals": {str(k): round(v, 2) for k, v in self._day_totals.items()},
+            "day_totals": {
+                str(k): round(v["s"] / v["w"], 2) for k, v in self._day_totals.items()
+            },
+            "day_max": {str(k): round(v["M"], 2) for k, v in self._day_max.items()},
             "buckets": self._buckets,
         }
 
