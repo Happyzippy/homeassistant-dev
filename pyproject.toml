@@ -7,10 +7,12 @@ dependencies = []
 [dependency-groups]
 dev = [
     "homeassistant",
+    "matplotlib",
     "pytest",
     "pytest-asyncio",
     "pytest-homeassistant-custom-component",
     "ruff>=0.17.7",
+    "scipy",
 ]
 
 [tool.pytest.ini_options]

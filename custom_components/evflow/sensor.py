@@ -39,6 +39,7 @@ from .const import (
     MAX_HOURLY_KWH,
     MIN_HOURLY_KWH,
     MIN_SAMPLES,
+    PLANNER_HEURISTIC,
     PLANNER_LP,
 )
 from .planner import plan_charge, plan_charge_lp, window_spans
@@ -479,6 +480,12 @@ class EvFlowChargePlanSensor(SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         """Recalculate on SOC/price/forecast changes and every hour."""
+        if self._planner == PLANNER_LP:
+            # plan_charge_lp imports scipy lazily; do that import off the
+            # event loop so HA does not flag blocking calls in the loop
+            await self._hass.async_add_executor_job(
+                lambda: __import__("scipy.optimize", fromlist=["linprog"])
+            )
         self.async_on_remove(
             async_track_state_change_event(
                 self._hass,
@@ -535,25 +542,33 @@ class EvFlowChargePlanSensor(SensorEntity):
         except TypeError, ValueError:
             soc = self._min_soc
         elapsed = attrs.get("elapsed_hours", 0)
+        plan: dict | None = None
+        planner_used = PLANNER_HEURISTIC if self._planner != PLANNER_LP else PLANNER_LP
         if self._planner == PLANNER_LP:
             # LP constrained to the same charge windows as the heuristic
             # planner (scipy is a manifest requirement; imported lazily in
-            # plan_charge_lp).
-            plan = plan_charge_lp(
-                start,
-                forecast_avg,
-                prices,
-                soc,
-                self._min_soc,
-                self._charger_kw,
-                BATTERY_CAPACITY_KWH,
-                0.25,
-                self._target_soc,
-                day_max,
-                elapsed,
-                win_spans=window_spans(start, forecast_avg, elapsed),
-            )
-        else:
+            # plan_charge_lp). If the window constraint makes it infeasible,
+            # fall back to the heuristic plan rather than failing the sensor.
+            try:
+                plan = plan_charge_lp(
+                    start,
+                    forecast_avg,
+                    prices,
+                    soc,
+                    self._min_soc,
+                    self._charger_kw,
+                    BATTERY_CAPACITY_KWH,
+                    0.25,
+                    self._target_soc,
+                    day_max,
+                    elapsed,
+                    win_spans=window_spans(start, forecast_avg, elapsed),
+                )
+            except RuntimeError:
+                _LOGGER.warning("LP planner infeasible; falling back to heuristic")
+                plan = None
+                planner_used = PLANNER_HEURISTIC
+        if plan is None:
             plan = plan_charge(
                 start,
                 forecast_avg,
@@ -576,7 +591,7 @@ class EvFlowChargePlanSensor(SensorEntity):
             "target_soc": self._target_soc,
             "min_soc": self._min_soc,
             "charger_power_kw": self._charger_kw,
-            "planner": self._planner,
+            "planner": planner_used,
         }
 
 

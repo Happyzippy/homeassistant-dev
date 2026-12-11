@@ -10,8 +10,14 @@ from .const import DOMAIN
 PLATFORMS = ["sensor"]
 
 
+async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload on options change so the charge plan uses the new settings."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up EV Flow from a config entry."""
+    entry.async_on_unload(entry.add_update_listener(async_update_options))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     async def handle_backfill(call: ServiceCall) -> None:
