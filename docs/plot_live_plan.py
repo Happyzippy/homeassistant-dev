@@ -23,10 +23,11 @@ from custom_components.evflow.planner import (  # noqa: E402
     plan_charge,
     plan_charge_lp,
     plan_charge_nightly,
+    window_spans,
 )
 from custom_components.evflow.sensor import _hourly_prices  # noqa: E402
 
-PREMIUM_PER_DAY = 0.05  # DKK/kWh additive premium per day ahead (negative = discount)
+PREMIUM_PER_DAY = 0.10  # DKK/kWh additive premium per day ahead (negative = discount)
 TARGET_SOC, MIN_SOC, CHARGER_KW, CAPACITY = 80.0, 20.0, 11.0, 77.0
 
 
@@ -119,6 +120,7 @@ def main() -> None:
         TARGET_SOC,
         day_max,
         d.get("elapsed_hours", 0),
+        win_spans=window_spans(start, avg, d.get("elapsed_hours", 0)),
     )
     lp_cost = sum(c * base[i] for i, c in enumerate(lp["charge_plan"]))
     lp_net, lp_end = net_cost(lp)

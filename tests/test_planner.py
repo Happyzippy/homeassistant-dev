@@ -6,8 +6,10 @@ import pytest
 
 from custom_components.evflow.planner import (
     plan_charge,
+    plan_charge_lp,
     plan_charge_nightly,
     trip_hours,
+    window_spans,
 )
 
 START = datetime(2026, 1, 5, 6, 0, tzinfo=UTC)  # a Monday 06:00 UTC
@@ -344,3 +346,39 @@ def test_soc_projection_replays_elapsed_actuals() -> None:
     assert abs(proj[elapsed] - 50.0) < 0.2
     # flat-then-declining sanity: proj[0] > proj[elapsed]
     assert proj[0] > proj[elapsed]
+
+
+def test_lp_respects_window_spans() -> None:
+    """With win_spans given, the LP may only charge inside those hours."""
+    start = datetime(2026, 12, 11, tzinfo=UTC)  # midnight
+    n = 48
+    avg = [0.0] * n
+    avg[30] = 10.0  # trip on day 1 -> day-0 window closes before it
+    prices = [1.0] * n
+    prices[5] = 0.1  # cheap hour inside day-0 window
+    prices[40] = 0.05  # even cheaper, but outside any window (after trip)
+    elapsed = 3
+    spans = window_spans(start, avg, elapsed)
+    plan = plan_charge_lp(
+        start,
+        avg,
+        prices,
+        50.0,
+        20.0,
+        11.0,
+        77.0,
+        0.25,
+        80.0,
+        None,
+        elapsed,
+        win_spans=spans,
+    )
+    in_window = [False] * n
+    for w0, w1 in spans:
+        for i in range(w0, min(w1, n)):
+            in_window[i] = True
+    for i, c in enumerate(plan["charge_plan"]):
+        if c > 1e-6:
+            assert in_window[i], f"charged outside window at hour {i}"
+    # and it did use the cheap in-window hour
+    assert plan["charge_plan"][5] > 0

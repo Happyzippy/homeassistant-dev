@@ -687,3 +687,19 @@ async def test_elapsed_actuals_scale_down_remaining_day(hass: HomeAssistant) -> 
         avg = sensor._attr_extra_state_attributes["forecast_avg"]
         assert all(v == 0.0 for v in avg[15:24])
         assert avg[5] == 3.0  # elapsed actuals untouched
+
+
+async def test_charge_plan_sensor_lp_option(hass: HomeAssistant) -> None:
+    """With planner=lp the charge plan sensor uses the windowed LP planner."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=ENTRY_DATA,
+        options={"planner": "lp", "target_soc": 80.0, "min_soc": 20.0},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.charge_plan")
+    assert state is not None
+    assert state.attributes["planner"] == "lp"
+    assert isinstance(state.attributes["charge_plan"], list)

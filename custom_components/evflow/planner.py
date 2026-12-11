@@ -50,6 +50,55 @@ def _fill_cheapest(
     return energy_kwh - remaining
 
 
+def window_spans(
+    start: datetime, forecast_avg: list[float], elapsed: int = 0
+) -> list[tuple[int, int]]:
+    """Charge-window hour spans (w0, w1 exclusive) over the horizon.
+
+    ``forecast_avg`` may include actuals in the leading ``elapsed`` hours;
+    those are never trips/departures and never start a window. Every UTC
+    calendar day gets a window, anchored at its midnight: it grows backwards to
+    the last trip before that midnight (arrival home) and forwards to the
+    day's first departure (trips within the post-midnight grace window count
+    as arrivals). A day with no departure leaves the window open - it merges
+    with the next day's window.
+    """
+    n = len(forecast_avg)
+    usage = [0.0 if i < elapsed else v for i, v in enumerate(forecast_avg)]
+
+    # Calendar-day segments aligned to UTC midnight, not to the current hour:
+    # segment 0 is [start, next midnight), later segments are full UTC days.
+    midnight = (start + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    h0 = max(1, int((midnight - start).total_seconds() // 3600))
+    segments: list[tuple[int, int]] = [(0, min(h0, n))]
+    for d in range(1, 8):
+        a = h0 + (d - 1) * 24
+        if a >= n:
+            break
+        segments.append((a, min(a + 24, n)))
+
+    all_trips = trip_hours(usage)
+    spans: list[tuple[int, int]] = []
+    for a, b in segments:
+        departures = [
+            i
+            for i in all_trips
+            if a <= i < b and i - a >= POST_MIDNIGHT_GRACE_HOURS and i >= elapsed
+        ]
+        w1 = departures[0] if departures else b  # no departure -> whole day
+        before = [i for i in all_trips if i < a]
+        # never start a window in the elapsed past: hour 0 of the horizon is
+        # today's midnight, so clamp the anchor to the first live hour
+        w0 = max(max(before) if before else a, elapsed)
+        if spans and w0 <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], w1))  # merge
+        else:
+            spans.append((w0, w1))
+    return spans
+
+
 def plan_charge(
     start: datetime,
     forecast_avg: list[float],
@@ -102,42 +151,9 @@ def plan_charge(
         _fill_cheapest(charge, prices, free_hours, min_kwh - soc_kwh, charger_kw)
         soc_kwh = min_kwh
 
-    # Calendar-day segments aligned to UTC midnight, not to the current hour:
-    # segment 0 is [start, next midnight), later segments are full UTC days.
-    midnight = (start + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    h0 = max(1, int((midnight - start).total_seconds() // 3600))
-    segments: list[tuple[int, int]] = [(0, min(h0, n))]
-    for d in range(1, 8):
-        a = h0 + (d - 1) * 24
-        if a >= n:
-            break
-        segments.append((a, min(a + 24, n)))
-
-    # Trips within the post-midnight grace window are arrivals, not departures.
-    all_trips = trip_hours(usage)
-
-    # Every calendar day gets a window, anchored at its midnight: it grows
-    # backwards to the last trip before that midnight (arrival home) and
-    # forwards to the day's first departure. A day with no departure leaves
-    # the window open - it simply merges with the next day's window.
-    win_spans: list[tuple[int, int]] = []  # (w0, w1) hour indices, w1 exclusive
-    for a, b in segments:
-        departures = [
-            i
-            for i in all_trips
-            if a <= i < b and i - a >= POST_MIDNIGHT_GRACE_HOURS and i >= elapsed
-        ]
-        w1 = departures[0] if departures else b  # no departure -> whole day
-        before = [i for i in all_trips if i < a]
-        # never start a window in the elapsed past: hour 0 of the horizon is
-        # today's midnight, so clamp the anchor to the first live hour
-        w0 = max(max(before) if before else a, elapsed)
-        if win_spans and w0 <= win_spans[-1][1]:
-            win_spans[-1] = (win_spans[-1][0], max(win_spans[-1][1], w1))  # merge
-        else:
-            win_spans.append((w0, w1))
+    # Charge windows: one per calendar day, anchored at its midnight (see
+    # window_spans). A day with no departure merges with the next day's window.
+    win_spans = window_spans(start, forecast_avg, elapsed)
 
     # Running SOC estimate so each window accounts for charging and driving
     # in all previous windows, not just the starting SOC.
@@ -289,6 +305,7 @@ def plan_charge_lp(
     target_soc: float = 80.0,
     day_max: dict[int, float] | None = None,
     elapsed: int = 0,
+    win_spans: list[tuple[int, int]] | None = None,
 ) -> dict:
     """LP planner: true cost minimum over the horizon via scipy.linprog.
 
@@ -301,8 +318,10 @@ def plan_charge_lp(
     usage, UTC weekday key) exceeds target_soc% of capacity, where the cap
     is 100. Hours with any forecast usage are not chargeable. ``elapsed``
     leading hours are history already reflected in ``soc_now``: never
-    chargeable and their usage is not subtracted again. scipy is imported
-    lazily so the deployed integration does not depend on it.
+    chargeable and their usage is not subtracted again. When ``win_spans``
+    is given (as from window_spans), charging is restricted to those hours.
+    scipy is imported lazily so the deployed integration does not depend on
+    it.
 
     Same output shape as plan_charge.
     """
@@ -340,9 +359,17 @@ def plan_charge_lp(
     first_free = next((i for i in range(n) if usage[i] <= 0 and i >= elapsed), n)
 
     def build_bounds(floor: float) -> list:
-        # elapsed hours are history: never chargeable
+        # elapsed hours are history: never chargeable; when win_spans is
+        # given, charging is only allowed inside those windows
+        in_window = [False] * n
+        if win_spans:
+            for w0, w1 in win_spans:
+                for i in range(w0, min(w1, n)):
+                    in_window[i] = True
         b = [
-            (0.0, 0.0) if usage[i] > 0 or i < elapsed else (0.0, charger_kw)
+            (0.0, 0.0)
+            if usage[i] > 0 or i < elapsed or (win_spans and not in_window[i])
+            else (0.0, charger_kw)
             for i in range(n)
         ]
         b.append((soc_now, soc_now))

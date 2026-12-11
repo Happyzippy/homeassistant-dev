@@ -22,11 +22,13 @@ from .const import (
     CONF_CHARGER_POWER_KW,
     CONF_FUTURE_PRICE_PREMIUM,
     CONF_MIN_SOC,
+    CONF_PLANNER,
     CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
     DEFAULT_CHARGER_POWER_KW,
     DEFAULT_FUTURE_PRICE_PREMIUM,
     DEFAULT_MIN_SOC,
+    DEFAULT_PLANNER,
     DEFAULT_TARGET_SOC,
     DOMAIN,
     FORECAST_HOURS,
@@ -37,8 +39,9 @@ from .const import (
     MAX_HOURLY_KWH,
     MIN_HOURLY_KWH,
     MIN_SAMPLES,
+    PLANNER_LP,
 )
-from .planner import plan_charge
+from .planner import plan_charge, plan_charge_lp, window_spans
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -472,6 +475,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._price_premium = opts.get(
             CONF_FUTURE_PRICE_PREMIUM, DEFAULT_FUTURE_PRICE_PREMIUM
         )
+        self._planner = opts.get(CONF_PLANNER, DEFAULT_PLANNER)
 
     async def async_added_to_hass(self) -> None:
         """Recalculate on SOC/price/forecast changes and every hour."""
@@ -530,18 +534,38 @@ class EvFlowChargePlanSensor(SensorEntity):
             soc = float(soc_state.state) if soc_state is not None else self._min_soc
         except TypeError, ValueError:
             soc = self._min_soc
-        plan = plan_charge(
-            start,
-            forecast_avg,
-            day_max,
-            prices,
-            soc,
-            self._target_soc,
-            self._min_soc,
-            self._charger_kw,
-            BATTERY_CAPACITY_KWH,
-            elapsed=attrs.get("elapsed_hours", 0),
-        )
+        elapsed = attrs.get("elapsed_hours", 0)
+        if self._planner == PLANNER_LP:
+            # LP constrained to the same charge windows as the heuristic
+            # planner (scipy is a manifest requirement; imported lazily in
+            # plan_charge_lp).
+            plan = plan_charge_lp(
+                start,
+                forecast_avg,
+                prices,
+                soc,
+                self._min_soc,
+                self._charger_kw,
+                BATTERY_CAPACITY_KWH,
+                0.25,
+                self._target_soc,
+                day_max,
+                elapsed,
+                win_spans=window_spans(start, forecast_avg, elapsed),
+            )
+        else:
+            plan = plan_charge(
+                start,
+                forecast_avg,
+                day_max,
+                prices,
+                soc,
+                self._target_soc,
+                self._min_soc,
+                self._charger_kw,
+                BATTERY_CAPACITY_KWH,
+                elapsed=elapsed,
+            )
         self._attr_native_value = plan["next_charge_start"] or "none"
         self._attr_extra_state_attributes = {
             "forecast_start": attrs["forecast_start"],
@@ -552,6 +576,7 @@ class EvFlowChargePlanSensor(SensorEntity):
             "target_soc": self._target_soc,
             "min_soc": self._min_soc,
             "charger_power_kw": self._charger_kw,
+            "planner": self._planner,
         }
 
 
