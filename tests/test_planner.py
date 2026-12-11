@@ -24,37 +24,37 @@ def test_trip_hours_threshold() -> None:
 
 
 def test_plan_charges_before_deadline_in_window() -> None:
-    """Two trip days: energy lands in the arrival→deadline windows."""
-    avg = _avg_with_trips({8: 10.0, 32: 10.0})  # Mon 08:00, Tue 08:00
+    """Window opens at Monday's last trip (arrival home) and closes at
+    Tuesday's first trip minus 30 min."""
+    avg = _avg_with_trips({8: 10.0, 32: 10.0})  # Mon 14:00, Tue 14:00
     day_max = {0: 20.0, 1: 25.0}
     prices = [1.0] * 168
     plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
 
-    # Day 0 window: hours 0..7, 20 kWh at 11 kW/h -> 11 + 9 in hours 0,1
-    assert plan["charge_plan"][0] == 11.0
-    assert plan["charge_plan"][1] == 9.0
-    assert all(plan["charge_plan"][i] == 0.0 for i in range(2, 8))
-    # Day 1 window: hours 8..31, 25 kWh -> 11 + 11 + 3 in hours 8,9,10
-    assert plan["charge_plan"][8] == 11.0
+    # One window: Mon 14:00 (arrival) -> Tue 13:30 (deadline). Hour 8 has
+    # forecast usage so charging starts at hour 9: 11 + 11 + 3 = 25 kWh.
+    assert plan["charge_plan"][8] == 0.0
     assert plan["charge_plan"][9] == 11.0
-    assert plan["charge_plan"][10] == 3.0
-    assert len(plan["windows"]) == 2
-    # Deadline for day 0 = first trip hour (08:00) minus 30 min
-    deadline = START + timedelta(hours=8) - timedelta(minutes=30)
+    assert plan["charge_plan"][10] == 11.0
+    assert plan["charge_plan"][11] == 3.0
+    assert all(plan["charge_plan"][i] == 0.0 for i in range(0, 8))
+    assert len(plan["windows"]) == 1
+    assert plan["windows"][0]["start"] == (START + timedelta(hours=8)).isoformat()
+    deadline = START + timedelta(hours=32) - timedelta(minutes=30)
     assert plan["windows"][0]["end"] == deadline.isoformat()
-    assert plan["next_charge_start"] == START.isoformat()
+    assert plan["next_charge_start"] == (START + timedelta(hours=9)).isoformat()
 
 
 def test_plan_prefers_cheapest_hours() -> None:
     """Energy is placed in the cheapest hours of the window, not the earliest."""
-    avg = _avg_with_trips({8: 10.0})
-    day_max = {0: 11.0}
+    avg = _avg_with_trips({32: 10.0})  # Tue 14:00 trip -> window from midnight
+    day_max = {1: 11.0}
     prices = [1.0] * 168
-    prices[5] = 0.1  # cheapest hour in the day-0 window
+    prices[20] = 0.1  # cheapest hour inside the window (hours 18..31)
     plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
-    assert plan["charge_plan"][5] == 11.0
-    assert plan["charge_plan"][0] == 0.0
-    assert plan["next_charge_start"] == (START + timedelta(hours=5)).isoformat()
+    assert plan["charge_plan"][20] == 11.0
+    assert plan["charge_plan"][18] == 0.0
+    assert plan["next_charge_start"] == (START + timedelta(hours=20)).isoformat()
 
 
 def test_plan_no_trips_tops_up_to_target() -> None:
@@ -70,14 +70,43 @@ def test_plan_no_trips_tops_up_to_target() -> None:
 
 def test_plan_respects_min_soc_floor_first() -> None:
     """Below the SOC floor, the deficit is charged immediately, cheapest hours."""
-    avg = _avg_with_trips({8: 10.0})
-    day_max = {}  # no energy sizing, isolates the floor top-up
+    avg = [0.0] * 168  # no trips: only the floor top-up runs
     prices = [1.0] * 168
     prices[3] = 0.1
-    plan = plan_charge(START, avg, day_max, prices, 10.0, 80.0, 20.0, 11.0, CAPACITY)
-    # (20-10)% of 77 = 7.7 kWh deficit, cheapest hour from now is hour 3
+    # target == current SOC so the opportunistic top-up adds nothing
+    plan = plan_charge(START, avg, {}, prices, 10.0, 10.0, 20.0, 11.0, CAPACITY)
+    # (20-10)% of 77 = 7.7 kWh deficit, cheapest free hour is hour 3
     assert plan["charge_plan"][3] == 7.7
     assert sum(plan["charge_plan"]) == 7.7
+
+
+def test_plan_days_align_to_utc_midnight() -> None:
+    """Days are calendar days: a post-midnight trip starts a new day's window."""
+    avg = _avg_with_trips({6: 5.0, 20: 10.0})  # Mon 12:00, Tue 02:00 UTC
+    day_max = {0: 5.0, 1: 15.0}
+    prices = [1.0] * 168
+    plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    assert len(plan["windows"]) == 1
+    # Window opens at Monday's last trip (12:00, arrival home) and closes at
+    # Tuesday's first trip (02:00) minus 30 min — the post-midnight trip starts
+    # the new calendar day, it does not extend Monday's window.
+    assert plan["windows"][0]["start"] == (START + timedelta(hours=6)).isoformat()
+    assert (
+        plan["windows"][0]["end"]
+        == (START + timedelta(hours=20) - timedelta(minutes=30)).isoformat()
+    )
+
+
+def test_plan_never_charges_during_forecast_usage() -> None:
+    """A small trip hour (below the trip threshold) still blocks charging."""
+    avg = _avg_with_trips({32: 10.0})  # Tue 14:00 trip -> window hours 18..31
+    avg[20] = 0.5  # car away at hour 20, but below TRIP_THRESHOLD_KWH
+    day_max = {1: 11.0}
+    prices = [1.0] * 168
+    prices[20] = 0.1  # hour 20 is the cheapest — must still be skipped
+    plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    assert plan["charge_plan"][20] == 0.0
+    assert sum(plan["charge_plan"]) == 11.0  # full energy scheduled elsewhere
 
 
 def test_plan_respects_charger_cap() -> None:

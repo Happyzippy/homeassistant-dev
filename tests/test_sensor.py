@@ -478,9 +478,9 @@ async def test_charge_plan_follows_forecast(hass: HomeAssistant) -> None:
     forecast = hass.data[DOMAIN][entry_id]
     plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
 
-    # Inject a trip into the forecast and refresh both sensors
+    # Inject a trip into tomorrow's calendar day and refresh both sensors
     now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
-    trip = now + timedelta(hours=10)
+    trip = now + timedelta(hours=30)
     forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
     forecast._day_max[trip.weekday()] = {"M": 30.0, "t": now.isoformat()}
     forecast._refresh()

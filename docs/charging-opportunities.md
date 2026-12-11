@@ -18,18 +18,28 @@ unit-tested without Home Assistant.
 
 ## Rule
 
-For each forecast day `d` (24-hour block of the horizon):
+For each forecast **calendar day** `d` (UTC days, aligned to midnight — the
+first segment runs from the current hour to the next midnight, later segments
+are full UTC days):
 
 - trip hours = hours with `forecast_avg[i] >= TRIP_THRESHOLD_KWH` (1 kWh)
-- **deadline** = first trip hour − 30 min (`DEPARTURE_LEAD`) — be at
-  target SOC by then
-- **arrival** = last trip hour + 30 min (`ARRIVAL_LAG`) — earliest useful
-  charge time
+- **deadline** of day `d` = first trip hour of `d` − 30 min
+  (`DEPARTURE_LEAD`) — be at target SOC by then
+- **arrival** after day `d` = last trip hour of `d` + 30 min
+  (`ARRIVAL_LAG`) — the window opens here
 
-The charge window for day `d` runs from the previous day's arrival to
-`d`'s deadline. The energy scheduled in that window is `day_max[weekday
-of d]` — the worst-case daily total — placed in the **cheapest hours of
-the window**, each hour capped at `charger_power_kw` kWh.
+A charge window runs from an arrival to the next day's deadline. The partial
+first segment (now → midnight) never opens a window by itself: if the car is
+out midday, its trips only count as "arrival home tonight", and the first
+window opens at that arrival and closes at tomorrow's first trip. If the
+first segment has no trips, the car is presumed away until midnight.
+
+The energy scheduled in a window is `day_max[weekday of the deadline day]` —
+the worst-case daily total — placed in the **cheapest hours of the
+window**, each hour capped at `charger_power_kw` kWh. Hours with any
+forecast usage (`forecast_avg[i] > 0`) are never charge hours — the car is
+driving then, even if the trip is too small to count as a deadline trip
+(e.g. a lunch errand).
 
 If no day in the horizon has any forecast trip, one opportunistic window
 covers the whole horizon and tops up to `target_soc` in the cheapest hours.
