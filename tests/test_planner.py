@@ -82,19 +82,39 @@ def test_plan_respects_min_soc_floor_first() -> None:
 
 def test_plan_days_align_to_utc_midnight() -> None:
     """Days are calendar days: a post-midnight trip starts a new day's window."""
-    avg = _avg_with_trips({6: 5.0, 20: 10.0})  # Mon 12:00, Tue 02:00 UTC
+    avg = _avg_with_trips({6: 5.0, 22: 10.0})  # Mon 12:00, Tue 04:00 UTC
     day_max = {0: 5.0, 1: 15.0}
     prices = [1.0] * 168
     plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
     assert len(plan["windows"]) == 1
     # Window opens at Monday's last trip (12:00, arrival home) and closes at
-    # Tuesday's first trip (02:00) minus 30 min — the post-midnight trip starts
-    # the new calendar day, it does not extend Monday's window.
+    # Tuesday's first departure (04:00) minus 30 min.
     assert plan["windows"][0]["start"] == (START + timedelta(hours=6)).isoformat()
     assert (
         plan["windows"][0]["end"]
-        == (START + timedelta(hours=20) - timedelta(minutes=30)).isoformat()
+        == (START + timedelta(hours=22) - timedelta(minutes=30)).isoformat()
     )
+
+
+def test_post_midnight_return_counts_as_arrival() -> None:
+    """A trip at 01:00 is 'driving home', not a departure: the window for the
+    08:00 deadline opens at the 01:00 return, not at midnight."""
+    start = datetime(2026, 1, 5, 22, 0, tzinfo=UTC)  # Monday 22:00 UTC
+    avg = _avg_with_trips(
+        {3: 10.0, 10: 10.0}
+    )  # Tue 01:00 (return), Tue 08:00 (departure)
+    day_max = {1: 20.0}
+    prices = [1.0] * 168
+    plan = plan_charge(start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    assert len(plan["windows"]) == 1
+    # opens at the 01:00 arrival, closes 30 min before the 08:00 departure
+    assert plan["windows"][0]["start"] == (start + timedelta(hours=3)).isoformat()
+    assert (
+        plan["windows"][0]["end"]
+        == (start + timedelta(hours=10) - timedelta(minutes=30)).isoformat()
+    )
+    # nothing is scheduled before the arrival or during trip hours
+    assert all(plan["charge_plan"][i] == 0.0 for i in range(0, 4))
 
 
 def test_plan_never_charges_during_forecast_usage() -> None:

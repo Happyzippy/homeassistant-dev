@@ -20,7 +20,9 @@ DEFAULT_CHARGER_POWER_KW = 11.0
 # the first such hour minus DEPARTURE_LEAD is the readiness deadline.
 TRIP_THRESHOLD_KWH = 1.0
 DEPARTURE_LEAD = timedelta(minutes=30)
-ARRIVAL_LAG = timedelta(minutes=30)
+# Trips this close after midnight are treated as "driving home", not as a
+# departure deadline.
+POST_MIDNIGHT_GRACE_HOURS = 3
 
 # Enyaq usable battery capacity (kWh) — converts SOC % to kWh
 BATTERY_CAPACITY_KWH = 77.0

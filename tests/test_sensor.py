@@ -494,6 +494,24 @@ async def test_charge_plan_follows_forecast(hass: HomeAssistant) -> None:
     assert state.attributes["windows"]
 
 
+async def test_hourly_prices_from_eds_raw_entries() -> None:
+    """EDS raw entries use hour/price keys and must map to the right hours."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    raw = [
+        {"hour": "2026-12-11T13:00:00+01:00", "price": 1.5},  # 12:00 UTC
+        {"hour": "2026-12-11T15:00:00+01:00", "price": 2.5},  # 14:00 UTC
+    ]
+    state = SimpleNamespace(state="1.1", attributes={"raw_today": raw})
+    prices = _hourly_prices(state, 4, start)
+    assert prices[0] == 2.5  # current hour 14:00 UTC
+    assert prices[1] == 1.1  # 15:00 UTC not in series -> flat fallback
+    assert prices[2] == 1.1
+
+
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 

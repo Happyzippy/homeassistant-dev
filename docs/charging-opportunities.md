@@ -18,21 +18,19 @@ unit-tested without Home Assistant.
 
 ## Rule
 
-For each forecast **calendar day** `d` (UTC days, aligned to midnight — the
-first segment runs from the current hour to the next midnight, later segments
-are full UTC days):
+Days are UTC **calendar days**, aligned to midnight (the first segment runs
+from the current hour to the next midnight; later segments are full UTC
+days).
 
 - trip hours = hours with `forecast_avg[i] >= TRIP_THRESHOLD_KWH` (1 kWh)
-- **deadline** of day `d` = first trip hour of `d` − 30 min
-  (`DEPARTURE_LEAD`) — be at target SOC by then
-- **arrival** after day `d` = last trip hour of `d` + 30 min
-  (`ARRIVAL_LAG`) — the window opens here
-
-A charge window runs from an arrival to the next day's deadline. The partial
-first segment (now → midnight) never opens a window by itself: if the car is
-out midday, its trips only count as "arrival home tonight", and the first
-window opens at that arrival and closes at tomorrow's first trip. If the
-first segment has no trips, the car is presumed away until midnight.
+- **deadline** of a day = its first trip hour − 30 min (`DEPARTURE_LEAD`),
+  ignoring trips within the first `POST_MIDNIGHT_GRACE_HOURS` (3 h) after
+  midnight — those are "driving home", not departures
+- **window** = [arrival, deadline]: it opens at the latest trip before the
+  deadline (the actual arrival home, even just after midnight) and closes at
+  the deadline. If no trips are known before a deadline, the window opens at
+  midnight — midnight is always assumed "home". The partial first segment
+  never opens a window by itself.
 
 The energy scheduled in a window is `day_max[weekday of the deadline day]` —
 the worst-case daily total — placed in the **cheapest hours of the

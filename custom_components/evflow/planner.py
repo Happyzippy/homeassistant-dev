@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 
 from .const import (
     DEPARTURE_LEAD,
+    POST_MIDNIGHT_GRACE_HOURS,
     TRIP_THRESHOLD_KWH,
 )
 
@@ -61,12 +62,13 @@ def plan_charge(
 ) -> dict:
     """Plan charging over the forecast horizon.
 
-    For each forecast day with trips, the readiness deadline is the first
-    trip hour minus DEPARTURE_LEAD; the charge window runs from the
-    previous day's arrival (last trip hour plus ARRIVAL_LAG) to that
-    deadline. Energy (the deadline day's worst-case total) is scheduled in
-    the cheapest hours of the window. Days without trips get one
-    opportunistic top-up window to target SOC.
+    Days are UTC calendar days (midnight-aligned). A calendar day's
+    deadline is its first trip hour outside the post-midnight grace window,
+    minus DEPARTURE_LEAD. A charge window opens at the latest trip before
+    that deadline (the arrival home; midnight if no trips are known) and
+    closes at the deadline. Energy (the deadline day's worst-case total,
+    day_max) is scheduled in the cheapest free hours of the window. With no
+    trips at all, one opportunistic window tops up to target SOC.
 
     Returns {"charge_plan", "windows", "next_charge_start"} where
     charge_plan[i] is the kWh to charge in hour i of the horizon.
@@ -102,14 +104,16 @@ def plan_charge(
             break
         segments.append((a, min(a + 24, n)))
 
-    # Per-calendar-day trip hours, deadlines, arrivals.
+    # Per-calendar-day deadlines. Trips within the grace window after
+    # midnight count as arrivals (driving home), not as departure deadlines.
+    all_trips = trip_hours(forecast_avg)
     first_trip: dict[int, int] = {}
-    last_trip: dict[int, int] = {}
     for d, (a, b) in enumerate(segments):
-        trips = [i for i in range(a, b) if forecast_avg[i] >= TRIP_THRESHOLD_KWH]
-        if trips:
-            first_trip[d] = trips[0]
-            last_trip[d] = trips[-1]
+        departures = [
+            i for i in all_trips if a <= i < b and i - a >= POST_MIDNIGHT_GRACE_HOURS
+        ]
+        if departures:
+            first_trip[d] = departures[0]
 
     # A window opens at an arrival (the last trip of a calendar day) and
     # closes at the next calendar day's deadline (its first trip minus
@@ -118,17 +122,21 @@ def plan_charge(
     deadline_days = [d for d in sorted(first_trip) if d > 0]
     if deadline_days:
         for d in deadline_days:
-            if d - 1 in last_trip:
-                w0 = last_trip[d - 1]  # arrived home after the previous day's last trip
-            elif d - 1 == 0:
-                w0 = segments[0][1]  # no trips today: car presumed away until midnight
+            # The window opens at the latest trip before the deadline — the
+            # actual arrival home, even if that was just after midnight.
+            prior = [i for i in all_trips if i < first_trip[d]]
+            if prior:
+                w0 = max(prior)  # actual arrival: latest trip before the deadline
             else:
-                w0 = segments[d - 1][0]  # full day without trips: home all day
+                # No known trips before the deadline: midnight is always
+                # assumed "home", so the window opens at the midnight that
+                # starts the deadline day.
+                w0 = segments[d][0]
             w1 = first_trip[d]  # charge up to (not including) the trip hour
             hours = [i for i in range(w0, max(w0, w1)) if forecast_avg[i] <= 0]
             if not hours:
                 continue
-            wd = t(h0 + (d - 1) * 24).weekday()
+            wd = t(segments[d][0]).weekday()
             energy = day_max.get(wd, 0.0)
             _fill_cheapest(charge, prices, hours, energy, charger_kw)
             windows.append(

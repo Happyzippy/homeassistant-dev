@@ -338,12 +338,15 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         }
 
 
-def _hourly_prices(state, n: int) -> list[float]:
+def _hourly_prices(state, n: int, start: datetime) -> list[float]:
     """Best-effort list of n hourly prices from the price sensor.
 
     Uses a raw price series attribute (raw_today/raw_tomorrow/today/
-    tomorrow/prices, entries either floats or {"value": ...}) when present,
-    aligned to the current hour; falls back to the current price flat.
+    tomorrow/prices). Entries may be floats, {"value": ...} or
+    {"hour"/"start": iso, "price"/"value": ...}; when timestamps are
+    present they are mapped to the matching forecast hour, otherwise the
+    series is aligned sequentially from start. Falls back to the current
+    price flat.
     """
     try:
         current = float(state.state)
@@ -356,16 +359,36 @@ def _hourly_prices(state, n: int) -> list[float]:
         if isinstance(val, list) and val:
             series = val
             break
-    if series:
-        flat: list[float] = []
-        for item in series:
-            v = item.get("value") if isinstance(item, dict) else item
+    if not series:
+        return prices
+    by_hour: dict[datetime, float] = {}
+    seq: list[float] = []
+    for item in series:
+        if isinstance(item, dict):
+            v = item.get("price", item.get("value"))
+            h = item.get("hour", item.get("start"))
+        else:
+            v, h = item, None
+        try:
+            v = float(v)
+        except TypeError, ValueError:
+            continue
+        seq.append(v)
+        if h is not None:
             try:
-                flat.append(float(v))
-            except TypeError, ValueError:
-                continue
-        for i in range(min(n, len(flat))):
-            prices[i] = flat[i]
+                by_hour[datetime.fromisoformat(str(h)).astimezone(UTC)] = v
+            except ValueError:
+                pass
+    if by_hour:
+        for i in range(n):
+            t = (start + timedelta(hours=i)).replace(
+                minute=0, second=0, microsecond=0, tzinfo=UTC
+            )
+            if t in by_hour:
+                prices[i] = by_hour[t]
+    else:
+        for i in range(min(n, len(seq))):
+            prices[i] = seq[i]
     return prices
 
 
@@ -436,7 +459,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         start = datetime.fromisoformat(attrs["forecast_start"])
         price_state = self._hass.states.get(self._price_sensor)
         prices = (
-            _hourly_prices(price_state, len(forecast_avg))
+            _hourly_prices(price_state, len(forecast_avg), start)
             if price_state is not None
             else [0.0] * len(forecast_avg)
         )
