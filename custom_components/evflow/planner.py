@@ -179,12 +179,17 @@ def plan_charge(
             )
     next_idx = next((i for i, c in enumerate(charge) if c > 0), None)
     # Projected SOC at the start of each hour, following the plan and the
-    # forecast usage.
-    soc = soc_now
+    # forecast usage. Elapsed hours replay their actual usage, so the
+    # projection starts at the implied SOC at the horizon start (midnight)
+    # and declines to soc_now at the current hour.
+    soc = max(
+        0.0, min(100.0, soc_now + sum(forecast_avg[:elapsed]) / capacity_kwh * 100)
+    )
     soc_projection: list[float] = []
     for i in range(n):
         soc_projection.append(round(soc, 1))
-        soc = max(0.0, min(100.0, soc + (charge[i] - usage[i]) / capacity_kwh * 100))
+        u = forecast_avg[i] if i < elapsed else usage[i]
+        soc = max(0.0, min(100.0, soc + (charge[i] - u) / capacity_kwh * 100))
     return {
         "charge_plan": [round(c, 2) for c in charge],
         "windows": windows,
@@ -250,11 +255,16 @@ def plan_charge_nightly(
         else:
             i += 1
     next_idx = next((i for i, c in enumerate(charge) if c > 0), None)
-    soc = soc_now
+    # Elapsed hours replay their actual usage, so the projection starts at
+    # the implied SOC at the horizon start and declines to soc_now now.
+    soc = max(
+        0.0, min(100.0, soc_now + sum(forecast_avg[:elapsed]) / capacity_kwh * 100)
+    )
     soc_projection: list[float] = []
     for i in range(n):
         soc_projection.append(round(soc, 1))
-        soc = max(0.0, min(100.0, soc + (charge[i] - usage[i]) / capacity_kwh * 100))
+        u = forecast_avg[i] if i < elapsed else usage[i]
+        soc = max(0.0, min(100.0, soc + (charge[i] - u) / capacity_kwh * 100))
     return {
         "charge_plan": [round(c, 2) for c in charge],
         "windows": windows,
@@ -371,6 +381,13 @@ def plan_charge_lp(
         else:
             i += 1
     next_idx = next((i for i, v in enumerate(charge) if v > 1e-6), None)
+    # The LP holds SOC flat over elapsed hours (their usage is zeroed), so
+    # back-compute the elapsed part of the projection from soc_now and the
+    # actual recorded usage.
+    projection = [round(s, 1) for s in soc[:n]]
+    for i in range(min(elapsed, n)):
+        back = sum(forecast_avg[i:elapsed]) / capacity_kwh * 100
+        projection[i] = round(max(0.0, min(100.0, soc_now + back)), 1)
     return {
         "charge_plan": [round(v, 2) for v in charge],
         "windows": windows,
@@ -379,5 +396,5 @@ def plan_charge_lp(
             if next_idx is not None
             else None
         ),
-        "soc_projection": [round(s, 1) for s in soc[:n]],
+        "soc_projection": projection,
     }

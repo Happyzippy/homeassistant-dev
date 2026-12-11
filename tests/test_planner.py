@@ -319,3 +319,28 @@ def test_lp_masks_elapsed_hours() -> None:
     )
     assert plan["charge_plan"][2] == 0.0
     assert all(c == 0.0 for c in plan["charge_plan"][:6])
+
+
+def test_soc_projection_replays_elapsed_actuals() -> None:
+    """Elapsed hours replay actual usage: projection starts at the implied
+    midnight SOC and declines to soc_now at the current hour."""
+    start = datetime(2026, 12, 11, tzinfo=UTC)  # midnight
+    n = 48
+    avg = [0.0] * n
+    avg[5] = 7.7  # actual trip in an elapsed hour
+    avg[14] = 7.7  # another one
+    avg[20] = 10.0  # future predicted trip
+    prices = [1.0] * n
+    day_max = {4: 30.0}
+    elapsed = 15
+    cap = 77.0
+    plan = plan_charge(
+        start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, cap, elapsed=elapsed
+    )
+    proj = plan["soc_projection"]
+    # implied SOC at midnight = 50% + (7.7 + 7.7) kWh
+    assert abs(proj[0] - (50.0 + 15.4 / cap * 100)) < 0.2
+    # declines to soc_now at the current hour
+    assert abs(proj[elapsed] - 50.0) < 0.2
+    # flat-then-declining sanity: proj[0] > proj[elapsed]
+    assert proj[0] > proj[elapsed]
