@@ -131,7 +131,9 @@ def plan_charge(
         ]
         w1 = departures[0] if departures else b  # no departure -> whole day
         before = [i for i in all_trips if i < a]
-        w0 = max(before) if before else a
+        # never start a window in the elapsed past: hour 0 of the horizon is
+        # today's midnight, so clamp the anchor to the first live hour
+        w0 = max(max(before) if before else a, elapsed)
         if win_spans and w0 <= win_spans[-1][1]:
             win_spans[-1] = (win_spans[-1][0], max(win_spans[-1][1], w1))  # merge
         else:
