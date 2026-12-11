@@ -639,3 +639,51 @@ async def test_horizon_starts_at_midnight_with_elapsed_actuals(
     # the elapsed hour with the 10% drop shows the actual 7.7 kWh
     h = (hour_start - timedelta(minutes=10)).hour
     assert abs(attrs["forecast_avg"][h] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+    # the horizon is a whole number of days: it ends on a midnight too, so
+    # the last predicted day is complete, never a half day
+    assert len(attrs["forecast_avg"]) == FORECAST_HOURS
+    assert FORECAST_HOURS % 24 == 0
+    end = start + timedelta(hours=FORECAST_HOURS)
+    assert end.hour == 0 and end.minute == 0
+
+
+async def test_elapsed_actuals_scale_down_remaining_day(hass: HomeAssistant) -> None:
+    """Elapsed hours count as-is towards the day total; only the remaining
+    hours are scaled to (weekday average - already driven). Driving the whole
+    average day already predicts no extra trip for the rest of the day."""
+    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    sensor = hass.data[DOMAIN][entry.entry_id]
+
+    # Freeze "now" at 2026-12-11 15:00 UTC -> elapsed = 15
+    now = datetime(2026, 12, 11, 15, 0, tzinfo=UTC)
+    wd = now.weekday()
+    with patch("custom_components.evflow.sensor.dt_util.utcnow", return_value=now):
+        # Buckets for today's weekday: predicted trips at 18:00 (10 kWh), 19:00 (6)
+        sensor._record(f"{wd}-18", 10.0, now)
+        sensor._record(f"{wd}-19", 6.0, now)
+        # Average day total for this weekday: 30 kWh
+        sensor._record_day_total(wd, 30.0, now)
+        sensor._record_day_max(wd, 30.0, now)
+        # Already drove 24.4 kWh in the elapsed hours 0..14
+        sensor._today_hourly = {5: 9.96, 6: 2.49, 13: 4.98, 14: 6.97}
+        sensor._refresh()
+        attrs = sensor._attr_extra_state_attributes
+        avg = attrs["forecast_avg"]
+
+        # elapsed hours are actuals, not rescaled
+        assert avg[5] == 9.96 and avg[14] == 6.97
+        # remaining hours scaled by (30 - 24.4) / (10 + 6) = 0.35
+        assert abs(avg[18] - 3.5) < 0.01
+        assert abs(avg[19] - 2.1) < 0.01
+        # whole day still sums to the weekday average
+        assert abs(sum(avg[0:24]) - 30.0) < 0.05
+
+        # Already drove more than the average day -> no extra trip predicted
+        sensor._today_hourly = {h: 3.0 for h in range(15)}  # 45 kWh > 30
+        sensor._refresh()
+        avg = sensor._attr_extra_state_attributes["forecast_avg"]
+        assert all(v == 0.0 for v in avg[15:24])
+        assert avg[5] == 3.0  # elapsed actuals untouched

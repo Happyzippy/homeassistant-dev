@@ -43,7 +43,7 @@ series:
       const h = entity.attributes.charger_power_kw || 11; const pts = [];
       for (const w of wins) {
         const a = new Date(w.start).getTime(); const b = new Date(w.end).getTime();
-        pts.push([a, h], [b, h], [b, null]);
+        pts.push([a, 0], [a, h], [b, h], [b, 0]);
       }
       return pts;
   - entity: sensor.charge_plan
@@ -95,12 +95,16 @@ series:
           }
         }
         out.sort((a, b) => a[0] - b[0]);
-        // hold the last known price flat for the rest of the 7d window
+        // hold the last known price flat, but only up to the forecast
+        // horizon end (forecast_start + 7d) — never past it, so the card does
+        // not show a half day beyond the last full predicted day
         let lastV = parseFloat(entity.state);
         let lastT = new Date().setMinutes(0, 0, 0);
         if (out.length) { lastT = out[out.length - 1][0]; lastV = out[out.length - 1][1]; }
+        const uf = hass.states['sensor.usage_forecast'];
+        const fs = uf && uf.attributes.forecast_start ? new Date(uf.attributes.forecast_start).getTime() : NaN;
+        const end = Number.isFinite(fs) ? fs + 7 * 86400000 : Date.now() + 7 * 86400000;
         if (Number.isFinite(lastV)) {
-          const end = Date.now() + 7 * 86400000;
           for (let t = lastT + 3600000; t <= end; t += 3600000) out.push([t, lastV]);
         }
         return out;

@@ -347,10 +347,16 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             if not dt or dt["w"] <= 0:
                 continue
             target = dt["s"] / dt["w"]
-            day_sum = sum(avg[a:b])
-            if day_sum > 0:
-                scale = target / day_sum
-                for i in range(a, b):
+            # Elapsed hours are actuals: they count towards the day total as
+            # they are, and only the remaining hours are scaled — so a day
+            # whose driving already happened predicts no extra trip (the
+            # remainder is scaled by max(0, target - already driven)).
+            done = sum(avg[i] for i in range(a, b) if i < elapsed)
+            future = [i for i in range(a, b) if i >= elapsed]
+            future_sum = sum(avg[i] for i in future)
+            if future_sum > 0:
+                scale = max(0.0, target - done) / future_sum
+                for i in future:
                     avg[i] = round(avg[i] * scale, 2)
         current = self._buckets.get(_bucket_key(start))
         self._attr_native_value = (
