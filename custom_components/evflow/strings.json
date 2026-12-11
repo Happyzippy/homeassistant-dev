@@ -13,5 +13,18 @@
     "abort": {
       "already_configured": "This car is already configured."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "EV Flow charging options",
+        "description": "Charging targets and charger limit for the charge plan.",
+        "data": {
+          "target_soc": "Target SOC before departure (%)",
+          "min_soc": "Minimum SOC floor (%)",
+          "charger_power_kw": "Charger power limit (kW)"
+        }
+      }
+    }
   }
 }

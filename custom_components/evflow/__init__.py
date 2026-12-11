@@ -17,7 +17,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def handle_backfill(call: ServiceCall) -> None:
         """Force a re-backfill of all EV Flow forecast sensors."""
         for sensor in hass.data.get(DOMAIN, {}).values():
-            await sensor.async_backfill()
+            if hasattr(sensor, "async_backfill"):
+                await sensor.async_backfill()
 
     if not hass.services.has_service(DOMAIN, "backfill"):
         hass.services.async_register(DOMAIN, "backfill", handle_backfill)

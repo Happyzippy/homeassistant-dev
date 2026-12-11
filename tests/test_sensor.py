@@ -449,6 +449,51 @@ async def test_three_mondays_update_rule_no_anchor(hass: HomeAssistant) -> None:
             break
 
 
+async def test_charge_plan_sensor_created(hass: HomeAssistant) -> None:
+    """The charge plan sensor exists next to the forecast sensor."""
+    await _setup(hass)
+    state = hass.states.get("sensor.charge_plan")
+    assert state is not None
+    assert "charge_plan" in state.attributes
+    assert "windows" in state.attributes
+    # SOC above target and no forecast trips: nothing to charge
+    hass.states.async_set("sensor.enyaq_battery_level", "95")
+    await hass.async_block_till_done()
+    entry_id = next(iter(hass.data[DOMAIN]))
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.charge_plan").state == "none"
+
+
+async def test_charge_plan_follows_forecast(hass: HomeAssistant) -> None:
+    """With a forecast trip and prices set, the plan schedules charging."""
+    await _setup(hass)
+    hass.states.async_set("sensor.energi_data_service", "1.5")
+    hass.states.async_set("sensor.enyaq_battery_level", "60")
+    await hass.async_block_till_done()
+
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+
+    # Inject a trip into the forecast and refresh both sensors
+    now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    trip = now + timedelta(hours=10)
+    forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
+    forecast._day_max[trip.weekday()] = {"M": 30.0, "t": now.isoformat()}
+    forecast._refresh()
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.charge_plan")
+    assert state.state != "none"
+    assert any(v > 0 for v in state.attributes["charge_plan"])
+    assert state.attributes["windows"]
+
+
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 

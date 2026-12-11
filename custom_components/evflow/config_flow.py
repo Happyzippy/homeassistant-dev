@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.helpers import selector
 
-from .const import CONF_BATTERY_SENSOR, CONF_PRICE_SENSOR, DOMAIN
+from .const import (
+    CONF_BATTERY_SENSOR,
+    CONF_CHARGER_POWER_KW,
+    CONF_MIN_SOC,
+    CONF_PRICE_SENSOR,
+    CONF_TARGET_SOC,
+    DEFAULT_CHARGER_POWER_KW,
+    DEFAULT_MIN_SOC,
+    DEFAULT_TARGET_SOC,
+    DOMAIN,
+)
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
@@ -33,3 +48,40 @@ class EvFlowConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(title="EV Flow", data=user_input)
 
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA)
+
+    @staticmethod
+    def async_get_options_flow(
+        config_entry: ConfigEntry,
+    ) -> EvFlowOptionsFlow:
+        """Get the options flow for this handler."""
+        return EvFlowOptionsFlow()
+
+
+class EvFlowOptionsFlow(OptionsFlow):
+    """Handle EV Flow options: charging targets and charger power."""
+
+    async def async_step_init(self, user_input: dict | None = None) -> ConfigFlowResult:
+        """Manage the options."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+
+        options = {**self.config_entry.options}
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_TARGET_SOC,
+                    default=options.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC),
+                ): vol.All(vol.Coerce(float), vol.Range(min=10, max=100)),
+                vol.Optional(
+                    CONF_MIN_SOC,
+                    default=options.get(CONF_MIN_SOC, DEFAULT_MIN_SOC),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+                vol.Optional(
+                    CONF_CHARGER_POWER_KW,
+                    default=options.get(
+                        CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=1, max=22)),
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)

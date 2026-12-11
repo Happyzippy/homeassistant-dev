@@ -19,6 +19,13 @@ from homeassistant.util import dt as dt_util
 from .const import (
     BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
+    CONF_CHARGER_POWER_KW,
+    CONF_MIN_SOC,
+    CONF_PRICE_SENSOR,
+    CONF_TARGET_SOC,
+    DEFAULT_CHARGER_POWER_KW,
+    DEFAULT_MIN_SOC,
+    DEFAULT_TARGET_SOC,
     DOMAIN,
     FORECAST_HOURS,
     HISTORY_BACKFILL,
@@ -27,6 +34,7 @@ from .const import (
     MIN_HOURLY_KWH,
     MIN_SAMPLES,
 )
+from .planner import plan_charge
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -330,12 +338,136 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         }
 
 
+def _hourly_prices(state, n: int) -> list[float]:
+    """Best-effort list of n hourly prices from the price sensor.
+
+    Uses a raw price series attribute (raw_today/raw_tomorrow/today/
+    tomorrow/prices, entries either floats or {"value": ...}) when present,
+    aligned to the current hour; falls back to the current price flat.
+    """
+    try:
+        current = float(state.state)
+    except TypeError, ValueError:
+        current = 0.0
+    prices = [current] * n
+    series = None
+    for key in ("raw_today", "raw_tomorrow", "today", "tomorrow", "prices"):
+        val = state.attributes.get(key)
+        if isinstance(val, list) and val:
+            series = val
+            break
+    if series:
+        flat: list[float] = []
+        for item in series:
+            v = item.get("value") if isinstance(item, dict) else item
+            try:
+                flat.append(float(v))
+            except TypeError, ValueError:
+                continue
+        for i in range(min(n, len(flat))):
+            prices[i] = flat[i]
+    return prices
+
+
+class EvFlowChargePlanSensor(SensorEntity):
+    """Advisory charge plan derived from the usage forecast and prices.
+
+    State is the ISO time of the next planned charge start (or "none").
+    Attributes carry the 168-hour charge_plan (kWh/h) and the charge
+    windows with their deadlines.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Charge plan"
+    _attr_icon = "mdi:ev-station"
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, forecast_sensor
+    ) -> None:
+        self._hass = hass
+        self._forecast_sensor = forecast_sensor
+        self._battery_sensor = entry.data[CONF_BATTERY_SENSOR]
+        self._price_sensor = entry.data[CONF_PRICE_SENSOR]
+        self._attr_unique_id = f"{entry.entry_id}_charge_plan"
+        opts = entry.options
+        self._target_soc = opts.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC)
+        self._min_soc = opts.get(CONF_MIN_SOC, DEFAULT_MIN_SOC)
+        self._charger_kw = opts.get(CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW)
+
+    async def async_added_to_hass(self) -> None:
+        """Recalculate on SOC/price changes and every hour."""
+        self.async_on_remove(
+            async_track_state_change_event(
+                self._hass, [self._battery_sensor, self._price_sensor], self._on_change
+            )
+        )
+        self.async_on_remove(
+            async_track_time_change(self._hass, self._on_change, minute=0, second=0)
+        )
+        self._recalc()
+
+    @callback
+    def _on_change(self, event_or_now) -> None:
+        """Recompute the plan."""
+        self._recalc()
+        self.async_write_ha_state()
+
+    def _recalc(self) -> None:
+        """Run the planner over the current forecast, prices, and SOC."""
+        attrs = self._forecast_sensor._attr_extra_state_attributes or {}
+        forecast_avg = attrs.get("forecast_avg") or []
+        day_max_raw = attrs.get("day_max") or {}
+        if not forecast_avg:
+            self._attr_native_value = "none"
+            self._attr_extra_state_attributes = {
+                "charge_plan": [],
+                "windows": [],
+                "next_charge_start": None,
+            }
+            return
+        day_max = {int(k): float(v) for k, v in day_max_raw.items()}
+        start = datetime.fromisoformat(attrs["forecast_start"])
+        price_state = self._hass.states.get(self._price_sensor)
+        prices = (
+            _hourly_prices(price_state, len(forecast_avg))
+            if price_state is not None
+            else [0.0] * len(forecast_avg)
+        )
+        soc_state = self._hass.states.get(self._battery_sensor)
+        try:
+            soc = float(soc_state.state) if soc_state is not None else self._min_soc
+        except TypeError, ValueError:
+            soc = self._min_soc
+        plan = plan_charge(
+            start,
+            forecast_avg,
+            day_max,
+            prices,
+            soc,
+            self._target_soc,
+            self._min_soc,
+            self._charger_kw,
+            BATTERY_CAPACITY_KWH,
+        )
+        self._attr_native_value = plan["next_charge_start"] or "none"
+        self._attr_extra_state_attributes = {
+            "charge_plan": plan["charge_plan"],
+            "windows": plan["windows"],
+            "next_charge_start": plan["next_charge_start"],
+            "target_soc": self._target_soc,
+            "min_soc": self._min_soc,
+            "charger_power_kw": self._charger_kw,
+        }
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the EV Flow usage forecast sensor."""
+    """Set up the EV Flow usage forecast and charge plan sensors."""
     sensor = EvFlowUsageForecastSensor(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = sensor
-    async_add_entities([sensor])
+    plan_sensor = EvFlowChargePlanSensor(hass, entry, sensor)
+    hass.data[DOMAIN][f"{entry.entry_id}_plan"] = plan_sensor
+    async_add_entities([sensor, plan_sensor])

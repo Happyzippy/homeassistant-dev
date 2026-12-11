@@ -8,6 +8,20 @@ DOMAIN = "evflow"
 CONF_BATTERY_SENSOR = "battery_sensor"
 CONF_PRICE_SENSOR = "price_sensor"
 
+# Charging plan options (entry.options, with defaults below)
+CONF_TARGET_SOC = "target_soc"
+CONF_MIN_SOC = "min_soc"
+CONF_CHARGER_POWER_KW = "charger_power_kw"
+DEFAULT_TARGET_SOC = 80.0
+DEFAULT_MIN_SOC = 20.0
+DEFAULT_CHARGER_POWER_KW = 11.0
+
+# A forecast hour with at least this much usage counts as a trip hour;
+# the first such hour minus DEPARTURE_LEAD is the readiness deadline.
+TRIP_THRESHOLD_KWH = 1.0
+DEPARTURE_LEAD = timedelta(minutes=30)
+ARRIVAL_LAG = timedelta(minutes=30)
+
 # Enyaq usable battery capacity (kWh) — converts SOC % to kWh
 BATTERY_CAPACITY_KWH = 77.0
 

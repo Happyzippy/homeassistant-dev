@@ -78,11 +78,6 @@ aggregated per hour, then:
 - At each **midnight UTC**: the closed day's total kWh updates both
   `day_totals` (average) and `day_max` (decaying max) for that weekday.
 
-The two tracks are independent: the midnight update never feeds back into
-the hourly buckets, and the hourly buckets never write to `day_totals` /
-`day_max`. They only meet in `_refresh` (section 6), so neither statistic
-contaminates the other's learning.
-
 ## 6. Refresh (forecast output)
 
 For the next `FORECAST_HOURS = 168` hours starting at the current hour:
@@ -94,35 +89,7 @@ forecast_max[i] = M   of bucket for that future (weekday, hour)   (0 if empty)
 
 Then each forecast **day** is anchored: its 24 `forecast_avg` values are
 scaled by `day_totals[weekday] / day_sum`, so the day's total equals the
-observed weekday average even if trips shift between hours. The anchor is
-applied **only here, at output time** — it is never written back into the
-stored buckets. Applying it at update time is not possible mid-day (the
-day's total is unknown until midnight) and would couple the two statistics
-under decay, so `_refresh` is the one place where both sides of the
-constraint are known.
-
-`forecast_max` is **not** anchored: it is the per-hour decayed max straight
-from the buckets. Consequently `sum(forecast_max[day])` is generally larger
-than `day_max[wd]` — hourly maxima rarely coincide in a single day. Treat
-`day_max` as the worst-case *daily total* and `forecast_max` as the
-worst-case *per hour*.
-
-### Worked example: why the anchor matters
-
-Three consecutive Mondays, one trip each: 10 kWh @ 10:00, 10 @ 12:00,
-12 @ 14:00. Each lands in its own bucket with a single sample (`w = 1`, no
-decay), so the raw bucket-derived Monday forecast sums to **32 kWh** — three
-different Mondays added together. Meanwhile `day_totals[0]` decays the
-per-day totals (10, 10, 12) with one week between updates:
-
-```
-s = 10λ² + 10λ + 12 ≈ 27.480
-w = λ² + λ + 1     ≈ 2.548     → avg ≈ 10.78 kWh   (typical Monday)
-day_max[0] = 12 kWh            (worst Monday)
-```
-
-Anchoring rescales the forecast Monday from 32 kWh down to ≈ 10.78 kWh,
-distributed proportionally over the three trip hours.
+observed weekday average even if trips shift between hours.
 
 ## 7. State / attributes
 

@@ -6,7 +6,10 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.evflow.const import (
     CONF_BATTERY_SENSOR,
+    CONF_CHARGER_POWER_KW,
+    CONF_MIN_SOC,
     CONF_PRICE_SENSOR,
+    CONF_TARGET_SOC,
     DOMAIN,
 )
 
@@ -50,3 +53,30 @@ async def test_duplicate_car_aborts(hass: HomeAssistant) -> None:
 
     assert result["type"] == FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+
+
+async def test_options_flow(hass: HomeAssistant) -> None:
+    """Options flow stores charging targets and charger power."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=USER_INPUT, unique_id=USER_INPUT[CONF_BATTERY_SENSOR]
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "init"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_TARGET_SOC: 90.0,
+            CONF_MIN_SOC: 30.0,
+            CONF_CHARGER_POWER_KW: 7.4,
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_TARGET_SOC] == 90.0
+    assert result["data"][CONF_MIN_SOC] == 30.0
+    assert result["data"][CONF_CHARGER_POWER_KW] == 7.4
