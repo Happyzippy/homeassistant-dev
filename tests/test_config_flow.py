@@ -7,7 +7,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.evflow.const import (
     CONF_BATTERY_SENSOR,
     CONF_CHARGER_POWER_KW,
-    CONF_FUTURE_PRICE_DISCOUNT,
+    CONF_FUTURE_PRICE_PREMIUM,
     CONF_MIN_SOC,
     CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
@@ -73,7 +73,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
             CONF_TARGET_SOC: 90.0,
             CONF_MIN_SOC: 30.0,
             CONF_CHARGER_POWER_KW: 7.4,
-            CONF_FUTURE_PRICE_DISCOUNT: 0.1,
+            CONF_FUTURE_PRICE_PREMIUM: 0.1,
         },
     )
     await hass.async_block_till_done()
@@ -82,4 +82,4 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     assert result["data"][CONF_TARGET_SOC] == 90.0
     assert result["data"][CONF_MIN_SOC] == 30.0
     assert result["data"][CONF_CHARGER_POWER_KW] == 7.4
-    assert result["data"][CONF_FUTURE_PRICE_DISCOUNT] == 0.1
+    assert result["data"][CONF_FUTURE_PRICE_PREMIUM] == 0.1

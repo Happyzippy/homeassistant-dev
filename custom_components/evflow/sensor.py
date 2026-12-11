@@ -20,12 +20,12 @@ from .const import (
     BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
     CONF_CHARGER_POWER_KW,
-    CONF_FUTURE_PRICE_DISCOUNT,
+    CONF_FUTURE_PRICE_PREMIUM,
     CONF_MIN_SOC,
     CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
     DEFAULT_CHARGER_POWER_KW,
-    DEFAULT_FUTURE_PRICE_DISCOUNT,
+    DEFAULT_FUTURE_PRICE_PREMIUM,
     DEFAULT_MIN_SOC,
     DEFAULT_TARGET_SOC,
     DOMAIN,
@@ -447,8 +447,8 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._target_soc = opts.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC)
         self._min_soc = opts.get(CONF_MIN_SOC, DEFAULT_MIN_SOC)
         self._charger_kw = opts.get(CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW)
-        self._price_discount = opts.get(
-            CONF_FUTURE_PRICE_DISCOUNT, DEFAULT_FUTURE_PRICE_DISCOUNT
+        self._price_premium = opts.get(
+            CONF_FUTURE_PRICE_PREMIUM, DEFAULT_FUTURE_PRICE_PREMIUM
         )
 
     async def async_added_to_hass(self) -> None:
@@ -501,8 +501,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         # are the least trustworthy), then clamp at 0: a negative raw price
         # plus a small premium still lands at 0.
         prices = [
-            max(0.0, p + self._price_discount * (i / 24.0))
-            for i, p in enumerate(prices)
+            max(0.0, p + self._price_premium * (i / 24.0)) for i, p in enumerate(prices)
         ]
         soc_state = self._hass.states.get(self._battery_sensor)
         try:

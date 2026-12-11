@@ -78,11 +78,19 @@ series:
     data_generator: >
       try {
         const out = [];
+        // Carnot forecast is raw spot: match the sensor's _hourly_prices by
+        // adding VAT (25%) on the spot part + tariff (VAT-inclusive) + the
+        // 0.05 DKK/kWh surcharge. raw_today/raw_tomorrow are already all-in.
+        const tariffs = (entity.attributes.tariffs || {}).tariffs || {};
         for (const key of ['raw_today', 'raw_tomorrow', 'forecast']) {
           for (const p of (entity.attributes[key] || [])) {
             if (!p || typeof p !== 'object') continue;
-            const v = parseFloat(p.price != null ? p.price : p.value);
+            let v = parseFloat(p.price != null ? p.price : p.value);
             const t = new Date(p.hour != null ? p.hour : p.start).getTime();
+            if (key === 'forecast' && Number.isFinite(v) && Number.isFinite(t)) {
+              const lh = new Date(t).getHours(); // local hour-of-day
+              v = Math.max(0, v) * 1.25 + (tariffs[String(lh)] || 0) + 0.05;
+            }
             if (Number.isFinite(v) && Number.isFinite(t)) out.push([t, v]);
           }
         }

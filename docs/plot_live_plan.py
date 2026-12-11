@@ -27,7 +27,7 @@ from custom_components.evflow.planner import (  # noqa: E402
 from custom_components.evflow.sensor import _hourly_prices  # noqa: E402
 
 PREMIUM_PER_DAY = 0.05  # DKK/kWh additive premium per day ahead (negative = discount)
-TARGET_SOC, MIN_SOC, CHARGER_KW, CAPACITY = 80.0, 5.0, 11.0, 77.0
+TARGET_SOC, MIN_SOC, CHARGER_KW, CAPACITY = 80.0, 20.0, 11.0, 77.0
 
 
 def main() -> None:

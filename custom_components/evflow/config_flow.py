@@ -14,12 +14,12 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_BATTERY_SENSOR,
     CONF_CHARGER_POWER_KW,
-    CONF_FUTURE_PRICE_DISCOUNT,
+    CONF_FUTURE_PRICE_PREMIUM,
     CONF_MIN_SOC,
     CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
     DEFAULT_CHARGER_POWER_KW,
-    DEFAULT_FUTURE_PRICE_DISCOUNT,
+    DEFAULT_FUTURE_PRICE_PREMIUM,
     DEFAULT_MIN_SOC,
     DEFAULT_TARGET_SOC,
     DOMAIN,
@@ -85,9 +85,9 @@ class EvFlowOptionsFlow(OptionsFlow):
                     ),
                 ): vol.All(vol.Coerce(float), vol.Range(min=1, max=22)),
                 vol.Optional(
-                    CONF_FUTURE_PRICE_DISCOUNT,
+                    CONF_FUTURE_PRICE_PREMIUM,
                     default=options.get(
-                        CONF_FUTURE_PRICE_DISCOUNT, DEFAULT_FUTURE_PRICE_DISCOUNT
+                        CONF_FUTURE_PRICE_PREMIUM, DEFAULT_FUTURE_PRICE_PREMIUM
                     ),
                 ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
             }

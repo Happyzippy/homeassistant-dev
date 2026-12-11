@@ -12,14 +12,14 @@ CONF_PRICE_SENSOR = "price_sensor"
 CONF_TARGET_SOC = "target_soc"
 CONF_MIN_SOC = "min_soc"
 CONF_CHARGER_POWER_KW = "charger_power_kw"
-CONF_FUTURE_PRICE_DISCOUNT = "future_price_discount"
+CONF_FUTURE_PRICE_PREMIUM = "future_price_premium"
 DEFAULT_TARGET_SOC = 80.0
 DEFAULT_MIN_SOC = 20.0
 DEFAULT_CHARGER_POWER_KW = 11.0
 # Additive per-day premium on prices (DKK/kWh, 0 = none). Applied as
 # price[i] += premium * (i / 24): future prices — especially low ones —
 # are less trustworthy, so they are shifted UP with age.
-DEFAULT_FUTURE_PRICE_DISCOUNT = 0.0
+DEFAULT_FUTURE_PRICE_PREMIUM = 0.0
 
 # The Carnot forecast series is raw spot price. EDS raw prices include VAT
 # (25%) on spot and tariffs, and tariffs.tariffs already carries VAT, so for
