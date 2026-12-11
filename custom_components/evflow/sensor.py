@@ -113,8 +113,10 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         if state is not None and state.state not in ("unknown", "unavailable"):
             self._prev_soc = float(state.state)
 
-        if not self._buckets:
-            await self._backfill_from_history()
+        # Always re-seed from history on setup: restored buckets are only a
+        # fallback if the recorder is unavailable, and _today_hourly (the
+        # elapsed hours' actuals) is only populated by the backfill.
+        await self._backfill_from_history()
 
         self.async_on_remove(
             async_track_state_change_event(
@@ -134,10 +136,12 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self.async_write_ha_state()
 
     async def _backfill_from_history(self) -> None:
-        """Seed buckets from recorder history of the battery sensor."""
+        """Seed buckets and today's hourly actuals from recorder history."""
         from homeassistant.components.recorder.history import (
             state_changes_during_period,
         )
+
+        self._today_hourly.clear()
 
         start = dt_util.utcnow() - HISTORY_BACKFILL
         try:
