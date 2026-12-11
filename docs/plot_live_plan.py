@@ -68,6 +68,7 @@ def main() -> None:
         MIN_SOC,
         CHARGER_KW,
         CAPACITY,
+        elapsed=d.get("elapsed_hours", 0),
     )
     cost = sum(c * base[i] for i, c in enumerate(plan["charge_plan"]))
     nightly = plan_charge_nightly(
@@ -116,6 +117,7 @@ def main() -> None:
         0.25,
         TARGET_SOC,
         day_max,
+        d.get("elapsed_hours", 0),
     )
     lp_cost = sum(c * base[i] for i, c in enumerate(lp["charge_plan"]))
     lp_net, lp_end = net_cost(lp)

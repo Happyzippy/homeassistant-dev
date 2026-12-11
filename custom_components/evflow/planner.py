@@ -60,8 +60,13 @@ def plan_charge(
     min_soc: float,
     charger_kw: float,
     capacity_kwh: float,
+    elapsed: int = 0,
 ) -> dict:
     """Plan charging over the forecast horizon.
+
+    ``elapsed`` is the number of leading hours that are already past (the
+    horizon starts at UTC midnight and elapsed hours carry actuals); they are
+    never charge hours and never count as departures.
 
     Days are UTC calendar days (midnight-aligned). Every calendar day gets
     a charge window, anchored at its midnight: it grows backwards to the last
@@ -81,11 +86,9 @@ def plan_charge(
     charge = [0.0] * n
     windows: list[dict] = []
 
-    # Hours in which the car is forecast to drive are never charge hours.
-    # Hour 0 is the current, partly elapsed hour: its bucket is a weekday
-    # average, so a trip already driven today must not block charging now
-    # or create a deadline. Treat only hours > 0 as trips.
-    free_hours = [i for i in range(n) if forecast_avg[i] <= 0 or i == 0]
+    # Elapsed hours are history: never chargeable. Hours with forecast
+    # usage are never charge hours either.
+    free_hours = [i for i in range(n) if i >= elapsed and forecast_avg[i] <= 0]
 
     # Emergency floor: if we are below min SOC, charge that first in the
     # cheapest free hours from now on.
@@ -109,7 +112,7 @@ def plan_charge(
         segments.append((a, min(a + 24, n)))
 
     # Trips within the post-midnight grace window are arrivals, not departures.
-    all_trips = [i for i in trip_hours(forecast_avg) if i > 0]
+    all_trips = trip_hours(forecast_avg)
 
     # Every calendar day gets a window, anchored at its midnight: it grows
     # backwards to the last trip before that midnight (arrival home) and
@@ -118,7 +121,9 @@ def plan_charge(
     win_spans: list[tuple[int, int]] = []  # (w0, w1) hour indices, w1 exclusive
     for a, b in segments:
         departures = [
-            i for i in all_trips if a <= i < b and i - a >= POST_MIDNIGHT_GRACE_HOURS
+            i
+            for i in all_trips
+            if a <= i < b and i - a >= POST_MIDNIGHT_GRACE_HOURS and i >= elapsed
         ]
         w1 = departures[0] if departures else b  # no departure -> whole day
         before = [i for i in all_trips if i < a]
@@ -134,7 +139,11 @@ def plan_charge(
         sim_soc = soc_kwh
         prev_end = 0
         for w0, w1 in win_spans:
-            hours = [i for i in range(w0, max(w0, w1)) if forecast_avg[i] <= 0]
+            hours = [
+                i
+                for i in range(w0, max(w0, w1))
+                if forecast_avg[i] <= 0 and i >= elapsed
+            ]
             if not hours:
                 continue
             wd = t(w0).weekday()
@@ -260,6 +269,7 @@ def plan_charge_lp(
     terminal_percentile: float = 0.05,
     target_soc: float = 80.0,
     day_max: dict[int, float] | None = None,
+    elapsed: int = 0,
 ) -> dict:
     """LP planner: true cost minimum over the horizon via scipy.linprog.
 
@@ -303,13 +313,12 @@ def plan_charge_lp(
     target_kwh = target_soc / 100 * capacity_kwh
     # The min-SOC floor only binds once charging is possible; before the
     # first free hour the battery can be driven below it (nothing to do).
-    first_free = next((i for i in range(n) if forecast_avg[i] <= 0), n)
+    first_free = next((i for i in range(n) if forecast_avg[i] <= 0 and i >= elapsed), n)
 
     def build_bounds(floor: float) -> list:
-        # hour 0 is the current hour: a trip already driven today (bucket
-        # average) must not block charging now
+        # elapsed hours are history: never chargeable
         b = [
-            (0.0, 0.0) if forecast_avg[i] > 0 and i > 0 else (0.0, charger_kw)
+            (0.0, 0.0) if forecast_avg[i] > 0 or i < elapsed else (0.0, charger_kw)
             for i in range(n)
         ]
         b.append((soc_now, soc_now))

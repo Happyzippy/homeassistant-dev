@@ -292,28 +292,30 @@ def test_plan_overcharge_capped_at_target_unless_day_max_exceeds() -> None:
     assert max(plan2["soc_projection"]) > 80.0
 
 
-def test_current_hour_trip_does_not_block_or_deadline() -> None:
-    """A trip in hour 0 (already driven) must not block charging or set a deadline."""
+def test_elapsed_hours_are_never_charged() -> None:
+    """Elapsed hours (actuals, horizon starts at midnight) are masked out."""
     avg = [0.0] * 168
-    avg[0] = 15.0  # current hour: trip already made today
+    avg[3] = 15.0  # trip in an elapsed hour
     prices = [1.0] * 168
-    prices[1] = 0.1  # cheap hour right after
-    plan = plan_charge(START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
-    # hour 0 is chargeable and the hour-0 trip creates no departure; the
-    # cheapest hour (1) is used first
-    assert plan["charge_plan"][0] >= 0.0
-    assert plan["next_charge_start"] == (START + timedelta(hours=1)).isoformat()
-    assert plan["windows"][0]["start"] == START.isoformat()
+    prices[6] = 0.1  # cheapest free hour after the elapsed ones
+    plan = plan_charge(
+        START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY, elapsed=6
+    )
+    assert all(plan["charge_plan"][i] == 0.0 for i in range(6))
+    assert plan["charge_plan"][3] == 0.0  # elapsed trip hour never charged
+    assert plan["next_charge_start"] == (START + timedelta(hours=6)).isoformat()
 
 
-def test_lp_allows_charging_in_current_hour() -> None:
-    """LP does not block hour 0 even if the current-hour bucket has usage."""
+def test_lp_masks_elapsed_hours() -> None:
+    """LP never charges in elapsed hours even if they are cheap and free."""
     pytest.importorskip("scipy")
     from custom_components.evflow.planner import plan_charge_lp
 
     avg = [0.0] * 168
-    avg[0] = 15.0
     prices = [1.0] * 168
-    prices[0] = 0.01  # current hour uniquely cheap -> LP must use it
-    plan = plan_charge_lp(START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0)
-    assert plan["charge_plan"][0] > 0  # current hour is chargeable
+    prices[2] = 0.01  # elapsed hour uniquely cheap -> must still be skipped
+    plan = plan_charge_lp(
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0, None, 6
+    )
+    assert plan["charge_plan"][2] == 0.0
+    assert all(c == 0.0 for c in plan["charge_plan"][:6])

@@ -81,6 +81,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._day_max: dict[int, dict] = {}  # weekday -> {"M","t"}
         self._pending_kwh = 0.0
         self._day_kwh = 0.0
+        self._today_hourly: dict[int, float] = {}  # UTC hour -> actual kWh today
         self._prev_soc: float | None = None
 
     async def async_added_to_hass(self) -> None:
@@ -171,7 +172,10 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         specific: dict[str, list[float]] = {}
         daytype: dict[str, list[float]] = {}
         latest: dict[str, datetime] = {}
+        today = dt_util.utcnow().date()
         for t, kwh in hourly.items():
+            if t.date() == today:
+                self._today_hourly[t.hour] = kwh
             specific.setdefault(_bucket_key(t), []).append(kwh)
             daytype.setdefault(_daytype_key(t), []).append(kwh)
             latest[_bucket_key(t)] = t
@@ -249,6 +253,10 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         ended = now - timedelta(hours=1)
         if self._pending_kwh != 0.0 or self._buckets:
             self._record(_bucket_key(ended), self._pending_kwh, now)
+        if ended.date() == now.date():
+            self._today_hourly[ended.hour] = self._pending_kwh
+        else:
+            self._today_hourly.clear()
         self._day_kwh += self._pending_kwh
         self._pending_kwh = 0.0
         if ended.date() != now.date():  # midnight UTC crossed: close the day
@@ -298,11 +306,21 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         b["t"] = now.isoformat()
 
     def _refresh(self) -> None:
-        """Compute state and forecast attributes from current buckets."""
-        start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        """Compute state and forecast attributes from current buckets.
+
+        The horizon starts at today's UTC midnight: elapsed hours are filled
+        with today's actual recorded usage, later hours use the buckets.
+        """
+        now = dt_util.utcnow()
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        elapsed = now.hour  # hours of today already past
         avg: list[float] = []
         mx: list[float] = []
         for i in range(FORECAST_HOURS):
+            if i < elapsed:
+                avg.append(round(self._today_hourly.get(i, 0.0), 2))
+                mx.append(round(self._today_hourly.get(i, 0.0), 2))
+                continue
             t = start + timedelta(hours=i)
             b = self._buckets.get(_bucket_key(t))
             if b and b["w"] > 0:
@@ -316,10 +334,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         # Segments are aligned to UTC midnight — slicing at 24h from a
         # non-midnight start would straddle two weekdays and smear one day's
         # peaks into the next day's hours.
-        midnight = (start + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        h0 = max(1, int((midnight - start).total_seconds() // 3600))
+        h0 = 24  # start is UTC midnight: every segment is a full day
         segments = [(0, min(h0, len(avg)))]
         for d in range(1, 8):
             a = h0 + (d - 1) * 24
@@ -332,11 +347,6 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             if not dt or dt["w"] <= 0:
                 continue
             target = dt["s"] / dt["w"]
-            if a == 0:
-                # Current partial day: usage already driven today (since UTC
-                # midnight) is reflected in the live SOC, so anchor the
-                # remaining hours to the remaining share of the day total.
-                target = max(0.0, target - self._day_kwh)
             day_sum = sum(avg[a:b])
             if day_sum > 0:
                 scale = target / day_sum
@@ -350,6 +360,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         )
         self._attr_extra_state_attributes = {
             "forecast_start": start.isoformat(),
+            "elapsed_hours": elapsed,
             "forecast_avg": avg,
             "forecast_max": mx,
             "day_totals": {
@@ -523,6 +534,7 @@ class EvFlowChargePlanSensor(SensorEntity):
             self._min_soc,
             self._charger_kw,
             BATTERY_CAPACITY_KWH,
+            elapsed=attrs.get("elapsed_hours", 0),
         )
         self._attr_native_value = plan["next_charge_start"] or "none"
         self._attr_extra_state_attributes = {
