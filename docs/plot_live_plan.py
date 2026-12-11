@@ -100,7 +100,9 @@ def main() -> None:
         )
         end_soc = max(0.0, min(100.0, end_soc))
         terminal_kwh = (end_soc - float(d["soc"])) / 100 * CAPACITY
-        ordered = sorted(prices[:n])
+        # value the leftover energy at raw prices — the future premium is a
+        # planning penalty, not the real value of stored energy
+        ordered = sorted(base[:n])
         ref_price = ordered[min(n - 1, int(0.10 * (n - 1)))]
         cost = sum(c * base[i] for i, c in enumerate(plan["charge_plan"]))
         credit = min(terminal_kwh * ref_price, cost)
