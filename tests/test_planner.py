@@ -249,36 +249,64 @@ def test_lp_planner_min_cost_and_constraints() -> None:
     assert all(c == 0.0 for i, c in enumerate(plan["charge_plan"]) if avg[i] > 0)
     assert all(c <= 11.0 + 1e-6 for c in plan["charge_plan"])
     assert min(plan["soc_projection"][1:]) >= 20.0 - 1e-6
-    # all charging lands in the two cheap hours
-    total = sum(plan["charge_plan"])
-    assert abs(plan["charge_plan"][20] + plan["charge_plan"][40] - total) < 1e-6
+    # the two cheap hours are filled first; the soft cap may add break-even
+    # charge at regular price but never exceeds 100% SOC
+    assert plan["charge_plan"][20] > 10.0
+    assert plan["charge_plan"][40] > 10.0
+    assert max(plan["soc_projection"]) <= 100.0 + 1e-6
     assert plan["next_charge_start"] is not None
-    # terminal SOC is capped at the 80% target (no day_max given)
+    # terminal SOC: soft cap at 80 (may exceed at penalty), hard bound 100
     end = (
         plan["soc_projection"][-1]
         + (plan["charge_plan"][-1] - avg[-1]) / CAPACITY * 100
     )
-    assert end <= 80.0 + 1e-6
-    assert max(plan["soc_projection"]) <= 80.0 + 1e-6
+    assert end <= 100.0 + 1e-6
+    assert max(plan["soc_projection"]) <= 100.0 + 1e-6
 
 
-def test_lp_planner_soc_cap_waived_when_day_max_exceeds_target() -> None:
-    """Days whose day_max exceeds 80% of capacity may charge above 80%."""
+def test_lp_planner_soft_cap_never_exceeds_100() -> None:
+    """The target cap is soft: with small day requirements the LP stays at
+    or below 80% even when energy is free or expensive; 100% is a hard
+    bound even when forced."""
     pytest.importorskip("scipy")
     from custom_components.evflow.planner import plan_charge_lp
 
     avg = [0.0] * 168
     prices = [1.0] * 168
     for i in range(48):
-        prices[i] = 0.01  # cheap early hours; p50 ref = 1.0 -> storing pays
-    big = {wd: 70.0 for wd in range(7)}  # 70 kWh > 80% of 77 kWh
+        prices[i] = 0.0  # free early hours
+    small = {wd: 10.0 for wd in range(7)}
     plan = plan_charge_lp(
-        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, big
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, small
     )
-    assert max(plan["soc_projection"]) > 80.0
-    # and with no day_max the same setup stays at 80
-    plan2 = plan_charge_lp(START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0)
+    # soft_ceil > terminal credit, so merely-cheap energy does NOT push past 80
+    assert max(plan["soc_projection"]) <= 80.0 + 1e-6
+    # but 100% is a hard bound even when forced
+    assert max(plan["soc_projection"]) <= 100.0 + 1e-6
+    # with expensive charging the soft penalty keeps it at/below target
+    plan2 = plan_charge_lp(
+        START, avg, [2.0] * 168, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, small
+    )
     assert max(plan2["soc_projection"]) <= 80.0 + 1e-6
+
+
+def test_lp_fills_to_full_before_high_requirement_day() -> None:
+    """A window serving a day whose requirement exceeds the target charge
+    gets a 100% soft ceiling: with free energy before the trip, the LP fills
+    to (nearly) full instead of stopping at 80%."""
+    pytest.importorskip("scipy")
+    from custom_components.evflow.planner import plan_charge_lp
+
+    avg = [0.0] * 168
+    avg[30] = 70.0  # big trip on day 1: forecast day sum 70 kWh > 61.6 target
+    prices = [1.0] * 168
+    for i in range(24):
+        prices[i] = 0.0  # free hours before the trip
+    plan = plan_charge_lp(
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, {1: 30.0}
+    )
+    assert max(plan["soc_projection"]) > 90.0
+    assert max(plan["soc_projection"]) <= 100.0 + 1e-6
 
 
 def test_plan_overcharge_capped_at_target_unless_day_max_exceeds() -> None:
@@ -382,3 +410,49 @@ def test_lp_respects_window_spans() -> None:
             assert in_window[i], f"charged outside window at hour {i}"
     # and it did use the cheap in-window hour
     assert plan["charge_plan"][5] > 0
+
+
+def test_planned_trip_beyond_target_allows_full_battery() -> None:
+    """A forecast trip whose day total exceeds the target SOC allows charging
+    to 100% (not just target), even if the historical day_max is smaller."""
+    start = datetime(2026, 12, 15, 0, tzinfo=UTC)  # a Tuesday midnight
+    n = 48
+    avg = [0.0] * n
+    avg[12] = 70.0  # planned 70 kWh trip Tuesday noon; day sum 70 > 61.6 target
+    prices = [1.0] * n
+    day_max = {1: 30.0}  # historical Tuesday worst case is below target
+    cap = 77.0
+    plan = plan_charge(start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, cap)
+    # window covering day 0 should charge beyond the 80% target
+    assert max(plan["soc_projection"]) > 80.0
+
+
+def test_lp_soft_floor_penalizes_ending_below_min() -> None:
+    """Ending below min_soc is allowed but expensive: with a huge early trip
+    and no chargeable hours left, the LP ends below min rather than going
+    infeasible, and the SOC never exceeds 100."""
+    pytest.importorskip("scipy")
+    from custom_components.evflow.planner import plan_charge_lp
+
+    avg = [0.0] * 48
+    avg[2] = 40.0  # big trip early; floor-0 feasible but ends below 20%
+    prices = [1.0] * 48
+    plan = plan_charge_lp(
+        datetime(2026, 12, 15, tzinfo=UTC),
+        avg,
+        prices,
+        30.0,
+        20.0,
+        11.0,
+        CAPACITY,
+        0.5,
+        80.0,
+    )
+    assert min(plan["soc_projection"]) >= 0.0 - 1e-6
+    assert max(plan["soc_projection"]) <= 100.0 + 1e-6
+    # ending below the floor happened (30% - 40kWh is below 20%)
+    end = (
+        plan["soc_projection"][-1]
+        + (plan["charge_plan"][-1] - avg[-1]) / CAPACITY * 100
+    )
+    assert end < 20.0 or min(plan["soc_projection"]) < 20.0

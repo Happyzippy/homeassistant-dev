@@ -29,6 +29,8 @@ from custom_components.evflow.sensor import _hourly_prices  # noqa: E402
 
 PREMIUM_PER_DAY = 0.10  # DKK/kWh additive premium per day ahead (negative = discount)
 TARGET_SOC, MIN_SOC, CHARGER_KW, CAPACITY = 80.0, 20.0, 11.0, 77.0
+# What-if: extra synthetic trips, each ("wednesday", hour UTC, kWh); [] disables
+EXTRA_TRIPS: list[tuple[str, int, float]] = [("saturday", 12, 15.0),("sunday", 12, 10.0)]
 
 
 def main() -> None:
@@ -36,7 +38,25 @@ def main() -> None:
     out = sys.argv[2] if len(sys.argv) > 2 else "docs/live-plan.png"
     d = json.load(open(src))
     start = datetime.fromisoformat(d["start"])
-    avg, n = d["avg"], len(d["avg"])
+    avg, n = list(d["avg"]), len(d["avg"])
+    extra_trip_at: list[tuple[datetime, float]] = []
+    weekdays = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ]
+    for wd_name, hour, kwh in EXTRA_TRIPS:
+        wd = weekdays.index(wd_name)
+        for i in range(n):
+            ti = start + timedelta(hours=i)
+            if ti.weekday() == wd and ti.hour == hour:
+                avg[i] += kwh
+                extra_trip_at.append((ti, kwh))
+                break
     ps = SimpleNamespace(
         state=d["price_state"],
         attributes={
@@ -110,20 +130,27 @@ def main() -> None:
 
     evflow_net, evflow_end = net_cost(plan)
     nightly_net, nightly_end = net_cost(nightly)
-    lp = plan_charge_lp(
-        start,
-        avg,
-        prices,
-        float(d["soc"]),
-        MIN_SOC,
-        CHARGER_KW,
-        CAPACITY,
-        0.25,
-        TARGET_SOC,
-        day_max,
-        d.get("elapsed_hours", 0),
-        win_spans=window_spans(start, avg, d.get("elapsed_hours", 0)),
-    )
+    try:
+        lp = plan_charge_lp(
+            start,
+            avg,
+            prices,
+            float(d["soc"]),
+            MIN_SOC,
+            CHARGER_KW,
+            CAPACITY,
+            0.25,
+            TARGET_SOC,
+            day_max,
+            d.get("elapsed_hours", 0),
+            win_spans=window_spans(start, avg, d.get("elapsed_hours", 0)),
+        )
+        lp_note = ""
+    except RuntimeError:
+        # windowed LP infeasible (e.g. what-if trip): show the heuristic plan
+        # in the LP slot and say so in the title
+        lp = plan
+        lp_note = " [LP infeasible -> heuristic]"
     lp_cost = sum(c * base[i] for i, c in enumerate(lp["charge_plan"]))
     lp_net, lp_end = net_cost(lp)
 
@@ -137,6 +164,14 @@ def main() -> None:
     fig, axes = plt.subplots(3, 1, figsize=(14, 9), sharex=True)
     ax = axes[0]
     ax.plot(t, avg, label="forecast avg", color="#03a9f4")
+    for trip_at, trip_kwh in extra_trip_at:
+        ax.axvline(
+            trip_at,
+            color="#f44336",
+            ls="--",
+            lw=1.5,
+            label=f"what-if +{trip_kwh:.0f} kWh",
+        )
     ax.plot(
         t,
         plan["charge_plan"],
@@ -173,7 +208,7 @@ def main() -> None:
         f"EV Flow plan on live data — evflow: {cost:.2f}/{evflow_net:.2f} DKK "
         f"(end {evflow_end:.0f}%) | nightly: {nightly_cost:.2f}/{nightly_net:.2f} "
         f"(end {nightly_end:.0f}%) | LP: {lp_cost:.2f}/{lp_net:.2f} "
-        f"(end {lp_end:.0f}%)  [gross/net]"
+        f"(end {lp_end:.0f}%){lp_note}  [gross/net]"
     )
     axes[1].plot(t, raw[:n], color="#c8c8c8", label="raw price")
     axes[1].plot(
