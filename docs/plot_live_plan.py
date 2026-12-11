@@ -81,6 +81,7 @@ def main() -> None:
         CAPACITY,
         (0, 5),
         ZoneInfo("Europe/Copenhagen"),
+        elapsed=d.get("elapsed_hours", 0),
     )
     nightly_cost = sum(c * base[i] for i, c in enumerate(nightly["charge_plan"]))
 

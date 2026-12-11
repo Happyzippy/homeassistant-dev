@@ -83,12 +83,16 @@ def plan_charge(
     def t(i: int) -> datetime:
         return start + timedelta(hours=i)
 
+    # Elapsed hours are history already reflected in soc_now: their recorded
+    # usage must not be subtracted again, only masked from charging/trips.
+    usage = [0.0 if i < elapsed else v for i, v in enumerate(forecast_avg)]
+
     charge = [0.0] * n
     windows: list[dict] = []
 
     # Elapsed hours are history: never chargeable. Hours with forecast
     # usage are never charge hours either.
-    free_hours = [i for i in range(n) if i >= elapsed and forecast_avg[i] <= 0]
+    free_hours = [i for i in range(n) if i >= elapsed and usage[i] <= 0]
 
     # Emergency floor: if we are below min SOC, charge that first in the
     # cheapest free hours from now on.
@@ -112,7 +116,7 @@ def plan_charge(
         segments.append((a, min(a + 24, n)))
 
     # Trips within the post-midnight grace window are arrivals, not departures.
-    all_trips = trip_hours(forecast_avg)
+    all_trips = trip_hours(usage)
 
     # Every calendar day gets a window, anchored at its midnight: it grows
     # backwards to the last trip before that midnight (arrival home) and
@@ -140,17 +144,15 @@ def plan_charge(
         prev_end = 0
         for w0, w1 in win_spans:
             hours = [
-                i
-                for i in range(w0, max(w0, w1))
-                if forecast_avg[i] <= 0 and i >= elapsed
+                i for i in range(w0, max(w0, w1)) if usage[i] <= 0 and i >= elapsed
             ]
             if not hours:
                 continue
             wd = t(w0).weekday()
             # Safety need: usage inside the window + the day's worst case
             # (day_max) + the min-SOC floor, minus what the sim already holds.
-            sim_soc -= sum(forecast_avg[prev_end:w0])
-            window_usage = sum(forecast_avg[w0 : min(w1, n)])
+            sim_soc -= sum(usage[prev_end:w0])
+            window_usage = sum(usage[w0 : min(w1, n)])
             needed = max(0.0, window_usage + day_max.get(wd, 0.0) + min_kwh - sim_soc)
             # Overcharge up to target SOC (full battery if the day's worst case
             # exceeds target) in hours at or below the window's average price.
@@ -180,9 +182,7 @@ def plan_charge(
     soc_projection: list[float] = []
     for i in range(n):
         soc_projection.append(round(soc, 1))
-        soc = max(
-            0.0, min(100.0, soc + (charge[i] - forecast_avg[i]) / capacity_kwh * 100)
-        )
+        soc = max(0.0, min(100.0, soc + (charge[i] - usage[i]) / capacity_kwh * 100))
     return {
         "charge_plan": [round(c, 2) for c in charge],
         "windows": windows,
@@ -201,14 +201,18 @@ def plan_charge_nightly(
     capacity_kwh: float = 77.0,
     window: tuple[int, int] = (0, 5),
     tz: ZoneInfo | None = None,
+    elapsed: int = 0,
 ) -> dict:
     """Comparison planner: every night, charge in [window) until target SOC.
 
     Window hours are local hour-of-day in ``tz`` (default UTC). Charging stops
-    at the target or when the window ends, whichever comes first. Same output
-    shape as plan_charge so the two plans can be compared directly.
+    at the target or when the window ends, whichever comes first. Elapsed
+    hours are history already reflected in ``soc_now``: not chargeable and
+    their usage is not subtracted again. Same output shape as plan_charge so
+    the two plans can be compared directly.
     """
     n = len(forecast_avg)
+    usage = [0.0 if i < elapsed else v for i, v in enumerate(forecast_avg)]
     charge = [0.0] * n
     windows: list[dict] = []
     sim_kwh = soc_now / 100 * capacity_kwh
@@ -217,11 +221,16 @@ def plan_charge_nightly(
     for i in range(n):
         tt = start + timedelta(hours=i)
         local_hour = tt.astimezone(tz).hour if tz else tt.hour
-        if w0 <= local_hour < w1 and forecast_avg[i] <= 0 and sim_kwh < target_kwh:
+        if (
+            i >= elapsed
+            and w0 <= local_hour < w1
+            and usage[i] <= 0
+            and sim_kwh < target_kwh
+        ):
             add = min(charger_kw, target_kwh - sim_kwh)
             charge[i] += add
             sim_kwh += add
-        sim_kwh = max(0.0, min(capacity_kwh, sim_kwh - forecast_avg[i]))
+        sim_kwh = max(0.0, min(capacity_kwh, sim_kwh - usage[i]))
     i = 0
     while i < n:
         if charge[i] > 0:
@@ -243,9 +252,7 @@ def plan_charge_nightly(
     soc_projection: list[float] = []
     for i in range(n):
         soc_projection.append(round(soc, 1))
-        soc = max(
-            0.0, min(100.0, soc + (charge[i] - forecast_avg[i]) / capacity_kwh * 100)
-        )
+        soc = max(0.0, min(100.0, soc + (charge[i] - usage[i]) / capacity_kwh * 100))
     return {
         "charge_plan": [round(c, 2) for c in charge],
         "windows": windows,
@@ -280,14 +287,19 @@ def plan_charge_lp(
     plot script). SOC must stay within [min_soc, cap] after the first hour,
     where cap is target_soc — except on days whose day_max (worst-case daily
     usage, UTC weekday key) exceeds target_soc% of capacity, where the cap
-    is 100. Hours with any forecast usage are not chargeable. scipy is
-    imported lazily so the deployed integration does not depend on it.
+    is 100. Hours with any forecast usage are not chargeable. ``elapsed``
+    leading hours are history already reflected in ``soc_now``: never
+    chargeable and their usage is not subtracted again. scipy is imported
+    lazily so the deployed integration does not depend on it.
 
     Same output shape as plan_charge.
     """
     from scipy.optimize import linprog
 
     n = len(forecast_avg)
+    # Elapsed hours are history already reflected in soc_now: never chargeable,
+    # and their recorded usage is not subtracted again.
+    usage = [0.0 if i < elapsed else v for i, v in enumerate(forecast_avg)]
     nv = 2 * n + 1  # charge[0..n-1], soc[0..n]
     cap_pct = 100.0 / capacity_kwh
 
@@ -308,17 +320,17 @@ def plan_charge_lp(
         row[n + i] = -1.0
         row[n + i + 1] = 1.0
         a_eq.append(row)
-        b_eq.append(-cap_pct * forecast_avg[i])
+        b_eq.append(-cap_pct * usage[i])
 
     target_kwh = target_soc / 100 * capacity_kwh
     # The min-SOC floor only binds once charging is possible; before the
     # first free hour the battery can be driven below it (nothing to do).
-    first_free = next((i for i in range(n) if forecast_avg[i] <= 0 and i >= elapsed), n)
+    first_free = next((i for i in range(n) if usage[i] <= 0 and i >= elapsed), n)
 
     def build_bounds(floor: float) -> list:
         # elapsed hours are history: never chargeable
         b = [
-            (0.0, 0.0) if forecast_avg[i] > 0 or i < elapsed else (0.0, charger_kw)
+            (0.0, 0.0) if usage[i] > 0 or i < elapsed else (0.0, charger_kw)
             for i in range(n)
         ]
         b.append((soc_now, soc_now))
