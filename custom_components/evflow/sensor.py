@@ -341,45 +341,45 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
 def _hourly_prices(state, n: int, start: datetime) -> list[float]:
     """Best-effort list of n hourly prices from the price sensor.
 
-    Uses a raw price series attribute (raw_today/raw_tomorrow/today/
-    tomorrow/prices). Entries may be floats, {"value": ...} or
-    {"hour"/"start": iso, "price"/"value": ...}; when timestamps are
-    present they are mapped to the matching forecast hour, otherwise the
-    series is aligned sequentially from start. Falls back to the current
-    price flat.
+    Uses the price series attributes (raw_today/raw_tomorrow for actuals,
+    forecast for the Carnot price forecast beyond, today/tomorrow/prices as
+    fallbacks). Entries may be floats, {"value": ...} or {"hour"/"start":
+    iso, "price"/"value": ...}; when timestamps are present they are
+    mapped to the matching forecast hour, otherwise the series is aligned
+    sequentially from start. Falls back to the current price flat.
     """
     try:
         current = float(state.state)
     except TypeError, ValueError:
         current = 0.0
     prices = [current] * n
-    series = None
-    for key in ("raw_today", "raw_tomorrow", "today", "tomorrow", "prices"):
-        val = state.attributes.get(key)
-        if isinstance(val, list) and val:
-            series = val
-            break
-    if not series:
-        return prices
+    # Merge all available series; later (more authoritative) keys win.
+    keys = ("prices", "tomorrow", "today", "forecast", "raw_tomorrow", "raw_today")
     by_hour: dict[datetime, float] = {}
     seq: list[float] = []
-    for item in series:
-        if isinstance(item, dict):
-            v = item.get("price", item.get("value"))
-            h = item.get("hour", item.get("start"))
-        else:
-            v, h = item, None
-        try:
-            v = float(v)
-        except TypeError, ValueError:
+    any_series = False
+    for key in keys:
+        series = state.attributes.get(key)
+        if not (isinstance(series, list) and series):
             continue
-        seq.append(v)
-        if h is not None:
+        any_series = True
+        for item in series:
+            if isinstance(item, dict):
+                v = item.get("price", item.get("value"))
+                h = item.get("hour", item.get("start"))
+            else:
+                v, h = item, None
             try:
-                by_hour[datetime.fromisoformat(str(h)).astimezone(UTC)] = v
-            except ValueError:
-                pass
-    if by_hour:
+                v = float(v)
+            except TypeError, ValueError:
+                continue
+            seq.append(v)
+            if h is not None:
+                try:
+                    by_hour[datetime.fromisoformat(str(h)).astimezone(UTC)] = v
+                except ValueError:
+                    pass
+    if any_series and by_hour:
         for i in range(n):
             t = (start + timedelta(hours=i)).replace(
                 minute=0, second=0, microsecond=0, tzinfo=UTC

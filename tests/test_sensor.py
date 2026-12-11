@@ -512,6 +512,29 @@ async def test_hourly_prices_from_eds_raw_entries() -> None:
     assert prices[2] == 1.1
 
 
+async def test_hourly_prices_merge_raw_and_carnot_forecast() -> None:
+    """raw_today/tomorrow cover the near term, the forecast attr the tail."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    attrs = {
+        "raw_today": [{"hour": "2026-12-11T15:00:00+01:00", "price": 2.5}],  # 14:00 UTC
+        # Carnot forecast: starts next day 00:00 local = 23:00 UTC today
+        "forecast": [
+            {"hour": "2026-12-12T00:00:00+01:00", "price": -0.02},  # 23:00 UTC
+            {"hour": "2026-12-12T01:00:00+01:00", "price": -0.04},  # 00:00 UTC next day
+        ],
+    }
+    state = SimpleNamespace(state="1.1", attributes=attrs)
+    prices = _hourly_prices(state, 12, start)
+    assert prices[0] == 2.5  # 14:00 UTC from raw_today
+    assert prices[9] == -0.02  # 23:00 UTC from forecast
+    assert prices[10] == -0.04  # next midnight UTC from forecast
+    assert prices[1] == 1.1  # gap hour -> flat current price
+
+
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 

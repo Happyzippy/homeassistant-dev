@@ -11,8 +11,9 @@ unit-tested without Home Assistant.
 
 - `forecast_avg` (168 hourly kWh) — detects trips
 - `day_max` (per-weekday worst-case daily kWh) — sizes each charge
-- hourly prices from the price sensor (raw series attribute if present,
-  otherwise the current price held flat)
+- hourly prices from the price sensor: `raw_today`/`raw_tomorrow` for
+  actuals, the `forecast` attribute (Carnot price forecast, when EDS has a
+  Carnot API key) for the days beyond, otherwise the current price held flat
 - current SOC, and options: `target_soc` (default 80 %), `min_soc`
   (default 20 %), `charger_power_kw` (default 11 kW)
 
@@ -60,5 +61,6 @@ cheapest hours from now on, regardless of windows (fail-safe).
 - Advisory only: nothing triggers the charger yet.
 - Deadline detection uses `forecast_avg` (routine trips); energy sizing
   uses worst-case `day_max`/`forecast_max` — conservative on both sides.
-- Prices beyond the available raw series are held flat at the current price.
+- Prices beyond the raw series come from EDS's `forecast` attribute (Carnot);
+  beyond that they are held flat at the current price.
 - The plan is recomputed on every SOC/price change and hourly.
