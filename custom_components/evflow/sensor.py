@@ -20,14 +20,18 @@ from .const import (
     BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
     CONF_CHARGER_POWER_KW,
+    CONF_FUTURE_PRICE_DISCOUNT,
     CONF_MIN_SOC,
     CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
     DEFAULT_CHARGER_POWER_KW,
+    DEFAULT_FUTURE_PRICE_DISCOUNT,
     DEFAULT_MIN_SOC,
     DEFAULT_TARGET_SOC,
     DOMAIN,
     FORECAST_HOURS,
+    FORECAST_SURCHARGE,
+    FORECAST_VAT,
     HISTORY_BACKFILL,
     LAMBDA_PER_WEEK,
     MAX_HOURLY_KWH,
@@ -309,16 +313,29 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
                 mx.append(0.0)
         # Anchor each forecast day's total to the weekday's observed daily
         # average, so the hourly shape can shift without changing the day sum.
-        for d in range(7):
-            wd = (start + timedelta(days=d)).weekday()
+        # Segments are aligned to UTC midnight — slicing at 24h from a
+        # non-midnight start would straddle two weekdays and smear one day's
+        # peaks into the next day's hours.
+        midnight = (start + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        h0 = max(1, int((midnight - start).total_seconds() // 3600))
+        segments = [(0, min(h0, len(avg)))]
+        for d in range(1, 8):
+            a = h0 + (d - 1) * 24
+            if a >= len(avg):
+                break
+            segments.append((a, min(a + 24, len(avg))))
+        for a, b in segments:
+            wd = (start + timedelta(hours=a)).weekday()
             dt = self._day_totals.get(wd)
             if not dt or dt["w"] <= 0:
                 continue
             target = dt["s"] / dt["w"]
-            day_sum = sum(avg[d * 24 : (d + 1) * 24])
+            day_sum = sum(avg[a:b])
             if day_sum > 0:
                 scale = target / day_sum
-                for i in range(d * 24, (d + 1) * 24):
+                for i in range(a, b):
                     avg[i] = round(avg[i] * scale, 2)
         current = self._buckets.get(_bucket_key(start))
         self._attr_native_value = (
@@ -349,12 +366,16 @@ def _hourly_prices(state, n: int, start: datetime) -> list[float]:
     sequentially from start. Falls back to the current price flat.
     """
     try:
-        current = float(state.state)
+        current = max(0.0, float(state.state))
     except TypeError, ValueError:
         current = 0.0
     prices = [current] * n
     # Merge all available series; later (more authoritative) keys win.
     keys = ("prices", "tomorrow", "today", "forecast", "raw_tomorrow", "raw_today")
+    # EDS publishes hourly grid tariffs separately; the Carnot `forecast`
+    # series is spot-only, so add the tariff for forecast entries.
+    tariffs = state.attributes.get("tariffs")
+    hourly_tariff = tariffs.get("tariffs", {}) if isinstance(tariffs, dict) else {}
     by_hour: dict[datetime, float] = {}
     seq: list[float] = []
     any_series = False
@@ -370,9 +391,19 @@ def _hourly_prices(state, n: int, start: datetime) -> list[float]:
             else:
                 v, h = item, None
             try:
-                v = float(v)
+                v = max(0.0, float(v))  # effective price is never negative
             except TypeError, ValueError:
                 continue
+            if key == "forecast" and h is not None:
+                # Carnot forecast is raw spot: EDS raw prices are spot+VAT,
+                # and tariffs.tariffs already includes VAT, so add VAT on the
+                # spot part plus the tariff and the fixed surcharge.
+                local_hour = int(str(h)[11:13])  # tariff keys are local hour-of-day
+                v = (
+                    v * (1 + FORECAST_VAT)
+                    + float(hourly_tariff.get(str(local_hour), 0.0))
+                    + FORECAST_SURCHARGE
+                )
             seq.append(v)
             if h is not None:
                 try:
@@ -416,6 +447,9 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._target_soc = opts.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC)
         self._min_soc = opts.get(CONF_MIN_SOC, DEFAULT_MIN_SOC)
         self._charger_kw = opts.get(CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW)
+        self._price_discount = opts.get(
+            CONF_FUTURE_PRICE_DISCOUNT, DEFAULT_FUTURE_PRICE_DISCOUNT
+        )
 
     async def async_added_to_hass(self) -> None:
         """Recalculate on SOC/price/forecast changes and every hour."""
@@ -463,6 +497,13 @@ class EvFlowChargePlanSensor(SensorEntity):
             if price_state is not None
             else [0.0] * len(forecast_avg)
         )
+        # Add the additive future premium with age first (low future prices
+        # are the least trustworthy), then clamp at 0: a negative raw price
+        # plus a small premium still lands at 0.
+        prices = [
+            max(0.0, p + self._price_discount * (i / 24.0))
+            for i, p in enumerate(prices)
+        ]
         soc_state = self._hass.states.get(self._battery_sensor)
         try:
             soc = float(soc_state.state) if soc_state is not None else self._min_soc

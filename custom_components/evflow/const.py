@@ -12,9 +12,21 @@ CONF_PRICE_SENSOR = "price_sensor"
 CONF_TARGET_SOC = "target_soc"
 CONF_MIN_SOC = "min_soc"
 CONF_CHARGER_POWER_KW = "charger_power_kw"
+CONF_FUTURE_PRICE_DISCOUNT = "future_price_discount"
 DEFAULT_TARGET_SOC = 80.0
 DEFAULT_MIN_SOC = 20.0
 DEFAULT_CHARGER_POWER_KW = 11.0
+# Additive per-day premium on prices (DKK/kWh, 0 = none). Applied as
+# price[i] += premium * (i / 24): future prices — especially low ones —
+# are less trustworthy, so they are shifted UP with age.
+DEFAULT_FUTURE_PRICE_DISCOUNT = 0.0
+
+# The Carnot forecast series is raw spot price. EDS raw prices include VAT
+# (25%) on spot and tariffs, and tariffs.tariffs already carries VAT, so for
+# forecast hours we add VAT on the spot part plus the tariff and the fixed
+# power-company surcharge to match what raw_today/raw_tomorrow report.
+FORECAST_VAT = 0.25
+FORECAST_SURCHARGE = 0.05  # DKK/kWh fixed surcharge to the power company
 
 # A forecast hour with at least this much usage counts as a trip hour;
 # the first such hour minus DEPARTURE_LEAD is the readiness deadline.

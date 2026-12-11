@@ -22,7 +22,8 @@
         "data": {
           "target_soc": "Target SOC before departure (%)",
           "min_soc": "Minimum SOC floor (%)",
-          "charger_power_kw": "Charger power limit (kW)"
+          "charger_power_kw": "Charger power limit (kW)",
+          "future_price_discount": "Additive premium on prices per day ahead (DKK/kWh, 0 = off)"
         }
       }
     }

@@ -9,6 +9,7 @@ in each of the next FORECAST_HOURS hours.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from .const import (
     DEPARTURE_LEAD,
@@ -121,6 +122,10 @@ def plan_charge(
     # itself — if the car is out midday, its trips are only "arrival home".
     deadline_days = [d for d in sorted(first_trip) if d > 0]
     if deadline_days:
+        # Running SOC estimate so each window accounts for charging and
+        # driving in all previous windows, not just the starting SOC.
+        sim_soc = soc_kwh
+        prev_end = 0
         for d in deadline_days:
             # The window opens at the latest trip before the deadline — the
             # actual arrival home, even if that was just after midnight.
@@ -137,13 +142,33 @@ def plan_charge(
             if not hours:
                 continue
             wd = t(segments[d][0]).weekday()
-            energy = day_max.get(wd, 0.0)
-            _fill_cheapest(charge, prices, hours, energy, charger_kw)
+            # Safety requirement: cover the usage inside the window itself,
+            # the worst-case day after the deadline, and still end >= min SOC.
+            sim_soc -= sum(forecast_avg[prev_end:w0])
+            window_usage = sum(forecast_avg[w0 : min(w1, n)])
+            needed = max(0.0, window_usage + day_max.get(wd, 0.0) + min_kwh - sim_soc)
+            # Overcharge as much as possible, but only up to target SOC —
+            # unless the deadline day's worst-case usage exceeds what target
+            # SOC holds, in which case the full battery is allowed. Charging
+            # happens only in hours cheaper than the window's average price
+            # (arbitrage) — the first, most certain night fills first.
+            target_kwh = target_soc / 100 * capacity_kwh
+            cap_kwh = capacity_kwh if day_max.get(wd, 0.0) > target_kwh else target_kwh
+            want = max(needed, cap_kwh - sim_soc)
+            filled = _fill_cheapest(charge, prices, hours, needed, charger_kw)
+            if want > needed:
+                avg_price = sum(prices[i] for i in hours) / len(hours)
+                cheap = [i for i in hours if prices[i] < avg_price]
+                filled += _fill_cheapest(
+                    charge, prices, cheap, want - needed, charger_kw
+                )
+            sim_soc += filled - window_usage
+            prev_end = w1
             windows.append(
                 {
                     "start": t(w0).isoformat(),
                     "end": (t(first_trip[d]) - DEPARTURE_LEAD).isoformat(),
-                    "kwh": round(energy, 2),
+                    "kwh": round(needed, 2),
                 }
             )
     else:
@@ -176,4 +201,169 @@ def plan_charge(
         "windows": windows,
         "next_charge_start": t(next_idx).isoformat() if next_idx is not None else None,
         "soc_projection": soc_projection,
+    }
+
+
+def plan_charge_nightly(
+    start: datetime,
+    forecast_avg: list[float],
+    prices: list[float],
+    soc_now: float,
+    target_soc: float = 80.0,
+    charger_kw: float = 11.0,
+    capacity_kwh: float = 77.0,
+    window: tuple[int, int] = (0, 5),
+    tz: ZoneInfo | None = None,
+) -> dict:
+    """Comparison planner: every night, charge in [window) until target SOC.
+
+    Window hours are local hour-of-day in ``tz`` (default UTC). Charging stops
+    at the target or when the window ends, whichever comes first. Same output
+    shape as plan_charge so the two plans can be compared directly.
+    """
+    n = len(forecast_avg)
+    charge = [0.0] * n
+    windows: list[dict] = []
+    sim_kwh = soc_now / 100 * capacity_kwh
+    target_kwh = target_soc / 100 * capacity_kwh
+    w0, w1 = window
+    for i in range(n):
+        tt = start + timedelta(hours=i)
+        local_hour = tt.astimezone(tz).hour if tz else tt.hour
+        if w0 <= local_hour < w1 and forecast_avg[i] <= 0 and sim_kwh < target_kwh:
+            add = min(charger_kw, target_kwh - sim_kwh)
+            charge[i] += add
+            sim_kwh += add
+        sim_kwh = max(0.0, min(capacity_kwh, sim_kwh - forecast_avg[i]))
+    i = 0
+    while i < n:
+        if charge[i] > 0:
+            j = i
+            while j < n and charge[j] > 0:
+                j += 1
+            windows.append(
+                {
+                    "start": (start + timedelta(hours=i)).isoformat(),
+                    "end": (start + timedelta(hours=j - 1)).isoformat(),
+                    "kwh": round(sum(charge[i:j]), 2),
+                }
+            )
+            i = j
+        else:
+            i += 1
+    next_idx = next((i for i, c in enumerate(charge) if c > 0), None)
+    soc = soc_now
+    soc_projection: list[float] = []
+    for i in range(n):
+        soc_projection.append(round(soc, 1))
+        soc = max(
+            0.0, min(100.0, soc + (charge[i] - forecast_avg[i]) / capacity_kwh * 100)
+        )
+    return {
+        "charge_plan": [round(c, 2) for c in charge],
+        "windows": windows,
+        "next_charge_start": (
+            (start + timedelta(hours=next_idx)).isoformat()
+            if next_idx is not None
+            else None
+        ),
+        "soc_projection": soc_projection,
+    }
+
+
+def plan_charge_lp(
+    start: datetime,
+    forecast_avg: list[float],
+    prices: list[float],
+    soc_now: float,
+    min_soc: float = 20.0,
+    charger_kw: float = 11.0,
+    capacity_kwh: float = 77.0,
+    terminal_percentile: float = 0.05,
+    target_soc: float = 80.0,
+    day_max: dict[int, float] | None = None,
+) -> dict:
+    """LP planner: true cost minimum over the horizon via scipy.linprog.
+
+    Variables: charge[i] (kWh in hour i) and soc[i] (percent at the start of
+    hour i, i = 0..n). Minimizes sum(price[i] * charge[i]) minus a terminal
+    credit that values the energy left in the battery at the given
+    percentile of the horizon's effective prices (default 5th, matching the
+    plot script). SOC must stay within [min_soc, cap] after the first hour,
+    where cap is target_soc — except on days whose day_max (worst-case daily
+    usage, UTC weekday key) exceeds target_soc% of capacity, where the cap
+    is 100. Hours with any forecast usage are not chargeable. scipy is
+    imported lazily so the deployed integration does not depend on it.
+
+    Same output shape as plan_charge.
+    """
+    from scipy.optimize import linprog
+
+    n = len(forecast_avg)
+    nv = 2 * n + 1  # charge[0..n-1], soc[0..n]
+    cap_pct = 100.0 / capacity_kwh
+
+    ordered = sorted(prices[:n])
+    ref_price = ordered[min(n - 1, int(terminal_percentile * (n - 1)))]
+
+    c = [0.0] * nv
+    for i in range(n):
+        c[i] = prices[i]
+    c[-1] = -ref_price * capacity_kwh / 100.0  # terminal SOC credit
+
+    # soc[i+1] - soc[i] - cap_pct * charge[i] = -cap_pct * usage[i]
+    a_eq = []
+    b_eq = []
+    for i in range(n):
+        row = [0.0] * nv
+        row[i] = -cap_pct
+        row[n + i] = -1.0
+        row[n + i + 1] = 1.0
+        a_eq.append(row)
+        b_eq.append(-cap_pct * forecast_avg[i])
+
+    bounds = []
+    for i in range(n):
+        bounds.append((0.0, 0.0) if forecast_avg[i] > 0 else (0.0, charger_kw))
+    bounds.append((soc_now, soc_now))
+    target_kwh = target_soc / 100 * capacity_kwh
+    for i in range(n):
+        wd = (start + timedelta(hours=i)).weekday()
+        cap = 100.0 if day_max and day_max.get(wd, 0.0) > target_kwh else target_soc
+        bounds.append((min_soc, cap))
+
+    res = linprog(c, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+    if not res.success:
+        raise RuntimeError(f"LP infeasible: {res.message}")
+
+    charge = [max(0.0, res.x[i]) for i in range(n)]
+    soc = [float(res.x[n + i]) for i in range(n + 1)]
+
+    windows: list[dict] = []
+    i = 0
+    while i < n:
+        if charge[i] > 1e-6:
+            j = i
+            while j < n and charge[j] > 1e-6:
+                j += 1
+            windows.append(
+                {
+                    "start": (start + timedelta(hours=i)).isoformat(),
+                    "end": (start + timedelta(hours=j - 1)).isoformat(),
+                    "kwh": round(sum(charge[i:j]), 2),
+                }
+            )
+            i = j
+        else:
+            i += 1
+    next_idx = next((i for i, v in enumerate(charge) if v > 1e-6), None)
+    return {
+        "charge_plan": [round(v, 2) for v in charge],
+        "windows": windows,
+        "next_charge_start": (
+            (start + timedelta(hours=next_idx)).isoformat()
+            if next_idx is not None
+            else None
+        ),
+        "soc_projection": [round(s, 1) for s in soc[:n]],
     }

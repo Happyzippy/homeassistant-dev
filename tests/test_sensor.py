@@ -370,16 +370,26 @@ async def test_forecast_day_sums_match_day_totals(hass: HomeAssistant) -> None:
 
     attrs = hass.states.get(SENSOR).attributes
     start = attrs["forecast_start"]
-    # Find the forecast day that is a Monday and check its sum
+    # Day segments are midnight-aligned (UTC), not 24h slices from start.
     from datetime import datetime as dt_cls
 
     start_dt = dt_cls.fromisoformat(start)
-    for d in range(7):
-        day_dt = start_dt + timedelta(days=d)
-        if day_dt.weekday() == 0:
-            day_sum = sum(attrs["forecast_avg"][d * 24 : (d + 1) * 24])
+    midnight = (start_dt + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    h0 = max(1, int((midnight - start_dt).total_seconds() // 3600))
+    segments = [(0, h0)] + [
+        (h0 + (d - 1) * 24, min(h0 + d * 24, len(attrs["forecast_avg"])))
+        for d in range(1, 8)
+        if h0 + (d - 1) * 24 < len(attrs["forecast_avg"])
+    ]
+    for a, b in segments:
+        if (start_dt + timedelta(hours=a)).weekday() == 0:
+            day_sum = sum(attrs["forecast_avg"][a:b])
             assert abs(day_sum - attrs["day_totals"]["0"]) < 0.05
             break
+    else:
+        raise AssertionError("no Monday segment in forecast")
 
 
 async def test_three_mondays_update_rule_no_anchor(hass: HomeAssistant) -> None:
@@ -471,7 +481,7 @@ async def test_charge_plan_follows_forecast(hass: HomeAssistant) -> None:
     """With a forecast trip and prices set, the plan schedules charging."""
     await _setup(hass)
     hass.states.async_set("sensor.energi_data_service", "1.5")
-    hass.states.async_set("sensor.enyaq_battery_level", "60")
+    hass.states.async_set("sensor.enyaq_battery_level", "40")
     await hass.async_block_till_done()
 
     entry_id = next(iter(hass.data[DOMAIN]))
@@ -530,9 +540,30 @@ async def test_hourly_prices_merge_raw_and_carnot_forecast() -> None:
     state = SimpleNamespace(state="1.1", attributes=attrs)
     prices = _hourly_prices(state, 12, start)
     assert prices[0] == 2.5  # 14:00 UTC from raw_today
-    assert prices[9] == -0.02  # 23:00 UTC from forecast
-    assert prices[10] == -0.04  # next midnight UTC from forecast
+    # negative spot clamps at 0, then surcharge 0.05 is added to forecast hours
+    assert prices[9] == 0.05
+    assert prices[10] == 0.05
     assert prices[1] == 1.1  # gap hour -> flat current price
+
+
+async def test_hourly_prices_add_tariff_to_carnot_forecast() -> None:
+    """Carnot forecast is raw spot: VAT on spot + tariff (incl. VAT) + surcharge."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    attrs = {
+        "forecast": [
+            {"hour": "2026-12-12T00:00:00+01:00", "price": -0.02}
+        ],  # 23:00 UTC
+        "tariffs": {"tariffs": {"0": 0.13, "23": 0.4}},  # local hour-of-day tariff
+    }
+    state = SimpleNamespace(state="1.1", attributes=attrs)
+    prices = _hourly_prices(state, 12, start)
+    # 23:00 UTC today == 00:00 local -> spot -0.02 clamped to 0, then
+    # 0 * 1.25 (VAT) + tariff 0.13 (already VAT-inclusive) + surcharge 0.05
+    assert prices[9] == 0.18
 
 
 async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:

@@ -12,10 +12,15 @@ unit-tested without Home Assistant.
 - `forecast_avg` (168 hourly kWh) — detects trips
 - `day_max` (per-weekday worst-case daily kWh) — sizes each charge
 - hourly prices from the price sensor: `raw_today`/`raw_tomorrow` for
-  actuals, the `forecast` attribute (Carnot price forecast, when EDS has a
-  Carnot API key) for the days beyond, otherwise the current price held flat
-- current SOC, and options: `target_soc` (default 80 %), `min_soc`
-  (default 20 %), `charger_power_kw` (default 11 kW)
+  actuals (tariff-inclusive), the `forecast` attribute (Carnot price
+  forecast, spot-only) for the days beyond — with EDS's hourly
+  `tariffs.tariffs` added on top — otherwise the current price held flat
+- current SOC, and options: `target_soc` (default 80 %, the overcharge
+  ceiling), `min_soc` (default 20 %, the safety floor),
+  `charger_power_kw` (default 11 kW), `future_price_discount` (default 0 =
+  off; additive DKK/kWh premium per day ahead, `price += premium × age in
+  days` — future prices, especially low ones, are shifted UP with age
+  because they are less trustworthy)
 
 ## Rule
 
@@ -33,9 +38,15 @@ days).
   midnight — midnight is always assumed "home". The partial first segment
   never opens a window by itself.
 
-The energy scheduled in a window is `day_max[weekday of the deadline day]` —
-the worst-case daily total — placed in the **cheapest hours of the
-window**, each hour capped at `charger_power_kw` kWh. Hours with any
+Energy in a window has two tiers:
+
+1. **Safety need** (always scheduled, cheapest hours first): `usage inside
+   the window + day_max[wd of deadline day] + min_soc − running SOC`,
+   clamped at 0 — the running SOC is simulated window by window, so each
+   window accounts for charging and driving in all previous windows.
+2. **Arbitrage overcharge** (only into hours priced below the window's
+   average): the extra up to `target_soc`, so cheap hours fill the battery
+   and expensive days stay at the safety minimum. Hours with any
 forecast usage (`forecast_avg[i] > 0`) are never charge hours — the car is
 driving then, even if the trip is too small to count as a deadline trip
 (e.g. a lunch errand).
@@ -53,6 +64,9 @@ cheapest hours from now on, regardless of windows (fail-safe).
 - `soc_projection`: 168 values, projected SOC % at the start of each hour,
   following `charge_plan` minus `forecast_avg`
 - `windows`: list of `{start, end, kwh}` charge windows
+
+The plan is cheapest-hours-first within the safety need, so it is already the
+lowest-cost feasible plan; `docs/live-plan.png` annotates the total cost.
 - `next_charge_start`, plus the active `target_soc` / `min_soc` /
   `charger_power_kw`
 
@@ -62,5 +76,8 @@ cheapest hours from now on, regardless of windows (fail-safe).
 - Deadline detection uses `forecast_avg` (routine trips); energy sizing
   uses worst-case `day_max`/`forecast_max` — conservative on both sides.
 - Prices beyond the raw series come from EDS's `forecast` attribute (Carnot);
-  beyond that they are held flat at the current price.
+  beyond that they are held flat at the current price. Negative prices are
+  clamped at 0 (tariffs still apply, so effective cost is never negative).
+  Surcharges already included in the price sensor's published values (EDS
+  tariff config) are part of those values as-is.
 - The plan is recomputed on every SOC/price change and hourly.
