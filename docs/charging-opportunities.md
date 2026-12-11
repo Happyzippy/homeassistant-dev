@@ -49,6 +49,8 @@ cheapest hours from now on, regardless of windows (fail-safe).
 
 - state: ISO time of the next planned charge start, or `"none"`
 - `charge_plan`: 168 values, kWh to charge in each hour (chartable)
+- `soc_projection`: 168 values, projected SOC % at the start of each hour,
+  following `charge_plan` minus `forecast_avg`
 - `windows`: list of `{start, end, kwh}` charge windows
 - `next_charge_start`, plus the active `target_soc` / `min_soc` /
   `charger_power_kw`

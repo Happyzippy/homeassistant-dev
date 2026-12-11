@@ -129,6 +129,21 @@ def test_plan_never_charges_during_forecast_usage() -> None:
     assert sum(plan["charge_plan"]) == 11.0  # full energy scheduled elsewhere
 
 
+def test_soc_projection_follows_plan_and_usage() -> None:
+    """soc_projection rises with planned charging and drops with forecast trips."""
+    avg = _avg_with_trips({32: 10.0})  # Tue 14:00 trip, 10 kWh
+    day_max = {1: 11.0}
+    plan = plan_charge(
+        START, avg, day_max, [1.0] * 168, 50.0, 80.0, 20.0, 11.0, CAPACITY
+    )
+    soc = plan["soc_projection"]
+    assert soc[0] == 50.0
+    # 11 kWh charged in hour 18 -> +14.3% at hour 19
+    assert abs(soc[19] - (50.0 + 11.0 / CAPACITY * 100)) < 0.1
+    # 10 kWh trip in hour 32 -> -13.0% at hour 33
+    assert abs(soc[33] - (soc[19] - 10.0 / CAPACITY * 100)) < 0.1
+
+
 def test_plan_respects_charger_cap() -> None:
     """No hour ever exceeds charger_power_kw of scheduled charging."""
     avg = _avg_with_trips({8: 10.0, 32: 10.0})

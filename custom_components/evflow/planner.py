@@ -162,8 +162,18 @@ def plan_charge(
             )
 
     next_idx = next((i for i, c in enumerate(charge) if c > 0), None)
+    # Projected SOC at the start of each hour, following the plan and the
+    # forecast usage.
+    soc = soc_now
+    soc_projection: list[float] = []
+    for i in range(n):
+        soc_projection.append(round(soc, 1))
+        soc = max(
+            0.0, min(100.0, soc + (charge[i] - forecast_avg[i]) / capacity_kwh * 100)
+        )
     return {
         "charge_plan": [round(c, 2) for c in charge],
         "windows": windows,
         "next_charge_start": t(next_idx).isoformat() if next_idx is not None else None,
+        "soc_projection": soc_projection,
     }

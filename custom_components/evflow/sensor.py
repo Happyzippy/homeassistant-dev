@@ -483,6 +483,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._attr_extra_state_attributes = {
             "forecast_start": attrs["forecast_start"],
             "charge_plan": plan["charge_plan"],
+            "soc_projection": plan["soc_projection"],
             "windows": plan["windows"],
             "next_charge_start": plan["next_charge_start"],
             "target_soc": self._target_soc,
