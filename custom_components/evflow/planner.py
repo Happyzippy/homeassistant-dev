@@ -63,16 +63,15 @@ def plan_charge(
 ) -> dict:
     """Plan charging over the forecast horizon.
 
-    Days are UTC calendar days (midnight-aligned). A calendar day's
-    deadline is its first trip hour outside the post-midnight grace window,
-    minus DEPARTURE_LEAD. A charge window opens at the latest trip before
-    that deadline (the arrival home; midnight if no trips are known) and
-    closes at the deadline. Energy (the deadline day's worst-case total,
-    day_max) is scheduled in the cheapest free hours of the window. With no
-    trips at all, one opportunistic window tops up to target SOC.
+    Days are UTC calendar days (midnight-aligned). Every calendar day gets
+    a charge window, anchored at its midnight: it grows backwards to the last
+    trip before that midnight (arrival home) and forwards to the day's first
+    departure minus DEPARTURE_LEAD (trips within the post-midnight grace
+    window count as arrivals, not departures). A day with no departure just
+    extends the window, merging with the next day.
 
-    Returns {"charge_plan", "windows", "next_charge_start"} where
-    charge_plan[i] is the kWh to charge in hour i of the horizon.
+    Returns {"charge_plan", "windows", "next_charge_start", "soc_projection"}
+    where charge_plan[i] is the kWh to charge in hour i of the horizon.
     """
     n = len(forecast_avg)
 
@@ -94,6 +93,7 @@ def plan_charge(
     min_kwh = min_soc / 100 * capacity_kwh
     if soc_kwh < min_kwh:
         _fill_cheapest(charge, prices, free_hours, min_kwh - soc_kwh, charger_kw)
+        soc_kwh = min_kwh
 
     # Calendar-day segments aligned to UTC midnight, not to the current hour:
     # segment 0 is [start, next midnight), later segments are full UTC days.
@@ -108,60 +108,50 @@ def plan_charge(
             break
         segments.append((a, min(a + 24, n)))
 
-    # Per-calendar-day deadlines. Trips within the grace window after
-    # midnight count as arrivals (driving home), not as departure deadlines.
+    # Trips within the post-midnight grace window are arrivals, not departures.
     all_trips = [i for i in trip_hours(forecast_avg) if i > 0]
-    first_trip: dict[int, int] = {}
-    for d, (a, b) in enumerate(segments):
+
+    # Every calendar day gets a window, anchored at its midnight: it grows
+    # backwards to the last trip before that midnight (arrival home) and
+    # forwards to the day's first departure. A day with no departure leaves
+    # the window open - it simply merges with the next day's window.
+    win_spans: list[tuple[int, int]] = []  # (w0, w1) hour indices, w1 exclusive
+    for a, b in segments:
         departures = [
             i for i in all_trips if a <= i < b and i - a >= POST_MIDNIGHT_GRACE_HOURS
         ]
-        if departures:
-            first_trip[d] = departures[0]
+        w1 = departures[0] if departures else b  # no departure -> whole day
+        before = [i for i in all_trips if i < a]
+        w0 = max(before) if before else a
+        if win_spans and w0 <= win_spans[-1][1]:
+            win_spans[-1] = (win_spans[-1][0], max(win_spans[-1][1], w1))  # merge
+        else:
+            win_spans.append((w0, w1))
 
-    # A window opens at an arrival (the last trip of a calendar day) and
-    # closes at the next calendar day's deadline (its first trip minus
-    # DEPARTURE_LEAD). The partial first segment never opens a window by
-    # itself — if the car is out midday, its trips are only "arrival home".
-    deadline_days = [d for d in sorted(first_trip) if d > 0]
-    if deadline_days:
-        # Running SOC estimate so each window accounts for charging and
-        # driving in all previous windows, not just the starting SOC.
+    # Running SOC estimate so each window accounts for charging and driving
+    # in all previous windows, not just the starting SOC.
+    if win_spans:
         sim_soc = soc_kwh
         prev_end = 0
-        for d in deadline_days:
-            # The window opens at the latest trip before the deadline — the
-            # actual arrival home, even if that was just after midnight.
-            prior = [i for i in all_trips if i < first_trip[d]]
-            if prior:
-                w0 = max(prior)  # actual arrival: latest trip before the deadline
-            else:
-                # No known trips before the deadline: midnight is always
-                # assumed "home", so the window opens at the midnight that
-                # starts the deadline day.
-                w0 = segments[d][0]
-            w1 = first_trip[d]  # charge up to (not including) the trip hour
+        for w0, w1 in win_spans:
             hours = [i for i in range(w0, max(w0, w1)) if forecast_avg[i] <= 0]
             if not hours:
                 continue
-            wd = t(segments[d][0]).weekday()
-            # Safety requirement: cover the usage inside the window itself,
-            # the worst-case day after the deadline, and still end >= min SOC.
+            wd = t(w0).weekday()
+            # Safety need: usage inside the window + the day's worst case
+            # (day_max) + the min-SOC floor, minus what the sim already holds.
             sim_soc -= sum(forecast_avg[prev_end:w0])
             window_usage = sum(forecast_avg[w0 : min(w1, n)])
             needed = max(0.0, window_usage + day_max.get(wd, 0.0) + min_kwh - sim_soc)
-            # Overcharge as much as possible, but only up to target SOC —
-            # unless the deadline day's worst-case usage exceeds what target
-            # SOC holds, in which case the full battery is allowed. Charging
-            # happens only in hours cheaper than the window's average price
-            # (arbitrage) — the first, most certain night fills first.
+            # Overcharge up to target SOC (full battery if the day's worst case
+            # exceeds target) in hours at or below the window's average price.
             target_kwh = target_soc / 100 * capacity_kwh
             cap_kwh = capacity_kwh if day_max.get(wd, 0.0) > target_kwh else target_kwh
             want = max(needed, cap_kwh - sim_soc)
             filled = _fill_cheapest(charge, prices, hours, needed, charger_kw)
             if want > needed:
                 avg_price = sum(prices[i] for i in hours) / len(hours)
-                cheap = [i for i in hours if prices[i] < avg_price]
+                cheap = [i for i in hours if prices[i] <= avg_price]
                 filled += _fill_cheapest(
                     charge, prices, cheap, want - needed, charger_kw
                 )
@@ -170,25 +160,10 @@ def plan_charge(
             windows.append(
                 {
                     "start": t(w0).isoformat(),
-                    "end": (t(first_trip[d]) - DEPARTURE_LEAD).isoformat(),
+                    "end": (t(w1) - DEPARTURE_LEAD).isoformat(),
                     "kwh": round(needed, 2),
                 }
             )
-    else:
-        # No forecast trips at all: opportunistic top-up to target SOC.
-        target_kwh = target_soc / 100 * capacity_kwh
-        _fill_cheapest(
-            charge, prices, free_hours, max(0.0, target_kwh - soc_kwh), charger_kw
-        )
-        if target_kwh > soc_kwh:
-            windows.append(
-                {
-                    "start": t(0).isoformat(),
-                    "end": t(n - 1).isoformat(),
-                    "kwh": round(target_kwh - soc_kwh, 2),
-                }
-            )
-
     next_idx = next((i for i, c in enumerate(charge) if c > 0), None)
     # Projected SOC at the start of each hour, following the plan and the
     # forecast usage.
