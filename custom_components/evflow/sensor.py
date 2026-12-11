@@ -395,10 +395,16 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._charger_kw = opts.get(CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW)
 
     async def async_added_to_hass(self) -> None:
-        """Recalculate on SOC/price changes and every hour."""
+        """Recalculate on SOC/price/forecast changes and every hour."""
         self.async_on_remove(
             async_track_state_change_event(
-                self._hass, [self._battery_sensor, self._price_sensor], self._on_change
+                self._hass,
+                [
+                    self._battery_sensor,
+                    self._price_sensor,
+                    self._forecast_sensor.entity_id,
+                ],
+                self._on_change,
             )
         )
         self.async_on_remove(

@@ -1,0 +1,74 @@
+# EV Flow debug dashboard card.
+# Paste into a dashboard via "Add card -> Manual" (YAML mode).
+# Requires the apexcharts-card frontend (HACS).
+# Note: column_span is a grid-layout key, not a card key — set the card's
+# width via the dashboard's grid layout, or wrap this card in a
+# "type: grid" card and put column_span on it there.
+type: custom:apexcharts-card
+graph_span: 7d
+span:
+  offset: +7d
+header:
+  show: true
+  title: EV Flow forecast
+series:
+  - entity: sensor.usage_forecast
+    name: Avg (kWh/h)
+    type: line
+    color: '#03a9f4'
+    stroke_width: 2
+    data_generator: >
+      const s = new Date(entity.attributes.forecast_start).getTime(); return
+      entity.attributes.forecast_avg.map((v, i) => [s + i * 3600000, v]);
+  - entity: sensor.usage_forecast
+    name: Max (kWh/h)
+    type: line
+    color: '#f44336'
+    opacity: 0.7
+    stroke_width: 2
+    data_generator: >
+      const s = new Date(entity.attributes.forecast_start).getTime(); return
+      entity.attributes.forecast_max.map((v, i) => [s + i * 3600000, v]);
+  - entity: sensor.charge_plan
+    name: Charge window
+    type: area
+    color: '#ffc107'
+    opacity: 0.25
+    stroke_width: 1
+    data_generator: >
+      const wins = entity.attributes.windows || []; const h = 2.0; const pts = [];
+      for (const w of wins) {
+        const a = new Date(w.start).getTime(); const b = new Date(w.end).getTime();
+        pts.push([a, h], [b, h], [b, null]);
+      }
+      return pts;
+  - entity: sensor.usage_forecast
+    name: Day total avg
+    type: column
+    color: '#4caf50'
+    opacity: 0.25
+    data_generator: >
+      const s = new Date(entity.attributes.forecast_start).getTime(); const day0
+      = new Date(s); day0.setUTCHours(0, 0, 0, 0); const dt =
+      entity.attributes.day_totals; return Array.from({length: 7}, (_, d) => {
+        const dayMs = day0.getTime() + d * 86400000;
+        const wd = (new Date(dayMs).getUTCDay() + 6) % 7;
+        return [dayMs + 12 * 3600000, dt[String(wd)] ?? 0];
+      });
+  - entity: sensor.usage_forecast
+    name: Day max
+    type: column
+    color: '#f44336'
+    opacity: 0.25
+    data_generator: >
+      const s = new Date(entity.attributes.forecast_start).getTime(); const day0
+      = new Date(s); day0.setUTCHours(0, 0, 0, 0); const dm =
+      entity.attributes.day_max; return Array.from({length: 7}, (_, d) => {
+        const dayMs = day0.getTime() + d * 86400000;
+        const wd = (new Date(dayMs).getUTCDay() + 6) % 7;
+        return [dayMs + 12 * 3600000, dm[String(wd)] ?? 0];
+      });
+yaxis:
+  - decimals: 1
+grid_options:
+  columns: full
