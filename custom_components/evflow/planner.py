@@ -83,7 +83,10 @@ def plan_charge(
     windows: list[dict] = []
 
     # Hours in which the car is forecast to drive are never charge hours.
-    free_hours = [i for i in range(n) if forecast_avg[i] <= 0]
+    # Hour 0 is the current, partly elapsed hour: its bucket is a weekday
+    # average, so a trip already driven today must not block charging now
+    # or create a deadline. Treat only hours > 0 as trips.
+    free_hours = [i for i in range(n) if forecast_avg[i] <= 0 or i == 0]
 
     # Emergency floor: if we are below min SOC, charge that first in the
     # cheapest free hours from now on.
@@ -107,7 +110,7 @@ def plan_charge(
 
     # Per-calendar-day deadlines. Trips within the grace window after
     # midnight count as arrivals (driving home), not as departure deadlines.
-    all_trips = trip_hours(forecast_avg)
+    all_trips = [i for i in trip_hours(forecast_avg) if i > 0]
     first_trip: dict[int, int] = {}
     for d, (a, b) in enumerate(segments):
         departures = [
@@ -322,17 +325,30 @@ def plan_charge_lp(
         a_eq.append(row)
         b_eq.append(-cap_pct * forecast_avg[i])
 
-    bounds = []
-    for i in range(n):
-        bounds.append((0.0, 0.0) if forecast_avg[i] > 0 else (0.0, charger_kw))
-    bounds.append((soc_now, soc_now))
     target_kwh = target_soc / 100 * capacity_kwh
-    for i in range(n):
-        wd = (start + timedelta(hours=i)).weekday()
-        cap = 100.0 if day_max and day_max.get(wd, 0.0) > target_kwh else target_soc
-        bounds.append((min_soc, cap))
+    # The min-SOC floor only binds once charging is possible; before the
+    # first free hour the battery can be driven below it (nothing to do).
+    first_free = next((i for i in range(n) if forecast_avg[i] <= 0), n)
 
-    res = linprog(c, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+    def build_bounds(floor: float) -> list:
+        # hour 0 is the current hour: a trip already driven today (bucket
+        # average) must not block charging now
+        b = [
+            (0.0, 0.0) if forecast_avg[i] > 0 and i > 0 else (0.0, charger_kw)
+            for i in range(n)
+        ]
+        b.append((soc_now, soc_now))
+        for i in range(n):
+            wd = (start + timedelta(hours=i)).weekday()
+            cap = 100.0 if day_max and day_max.get(wd, 0.0) > target_kwh else target_soc
+            b.append((floor if i >= first_free else 0.0, cap))
+        return b
+
+    res = linprog(c, A_eq=a_eq, b_eq=b_eq, bounds=build_bounds(min_soc), method="highs")
+    if not res.success:
+        # A big trip before the first chargeable hour can make the floor
+        # unreachable; retry without it rather than failing.
+        res = linprog(c, A_eq=a_eq, b_eq=b_eq, bounds=build_bounds(0.0), method="highs")
     if not res.success:
         raise RuntimeError(f"LP infeasible: {res.message}")
 

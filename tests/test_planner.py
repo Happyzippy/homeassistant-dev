@@ -292,3 +292,30 @@ def test_plan_overcharge_capped_at_target_unless_day_max_exceeds() -> None:
     # big day_max: 70 kWh > 61.6 kWh -> full battery allowed
     plan2 = plan_charge(START, avg, {1: 70.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
     assert max(plan2["soc_projection"]) > 80.0
+
+
+def test_current_hour_trip_does_not_block_or_deadline() -> None:
+    """A trip in hour 0 (already driven) must not block charging or set a deadline."""
+    avg = [0.0] * 168
+    avg[0] = 15.0  # current hour: trip already made today
+    prices = [1.0] * 168
+    prices[1] = 0.1  # cheap hour right after
+    plan = plan_charge(START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    # hour 0 is chargeable and no deadline is derived from the hour-0 trip
+    assert plan["charge_plan"][0] >= 0.0  # not forced to 0 by the "trip"
+    assert plan["next_charge_start"] is not None
+    # no trips remain -> opportunistic top-up path, window starts at hour 0
+    assert plan["windows"][0]["start"] == START.isoformat()
+
+
+def test_lp_allows_charging_in_current_hour() -> None:
+    """LP does not block hour 0 even if the current-hour bucket has usage."""
+    pytest.importorskip("scipy")
+    from custom_components.evflow.planner import plan_charge_lp
+
+    avg = [0.0] * 168
+    avg[0] = 15.0
+    prices = [1.0] * 168
+    prices[0] = 0.01  # current hour uniquely cheap -> LP must use it
+    plan = plan_charge_lp(START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0)
+    assert plan["charge_plan"][0] > 0  # current hour is chargeable

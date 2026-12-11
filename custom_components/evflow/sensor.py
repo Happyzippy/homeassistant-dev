@@ -332,6 +332,11 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             if not dt or dt["w"] <= 0:
                 continue
             target = dt["s"] / dt["w"]
+            if a == 0:
+                # Current partial day: usage already driven today (since UTC
+                # midnight) is reflected in the live SOC, so anchor the
+                # remaining hours to the remaining share of the day total.
+                target = max(0.0, target - self._day_kwh)
             day_sum = sum(avg[a:b])
             if day_sum > 0:
                 scale = target / day_sum

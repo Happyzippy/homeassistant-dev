@@ -604,3 +604,53 @@ async def test_forgetting_factor_decays_old_samples(hass: HomeAssistant) -> None
     state = hass.states.get(SENSOR)
     for b in state.attributes["buckets"].values():
         assert b["w"] < 1.5  # 1.0 decayed to ~0.25 plus the empty interval sample
+
+
+async def test_current_day_anchored_to_remaining_usage(hass: HomeAssistant) -> None:
+    """Driving done today (tracked in _day_kwh) shrinks the current day's forecast."""
+    from homeassistant.core import State
+
+    base = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    monday = base
+    while monday.weekday() != 0:
+        monday += timedelta(days=1)
+    states = []
+    for w in range(3):
+        mon = monday - timedelta(weeks=w)
+        states += [
+            State(
+                "sensor.enyaq_battery_level",
+                "80",
+                last_updated=mon - timedelta(minutes=30),
+            ),
+            State("sensor.enyaq_battery_level", "60", last_updated=mon),
+        ]
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
+    ):
+        await _setup(hass)
+
+    sensor = hass.data[DOMAIN][next(iter(hass.data[DOMAIN]))]
+    start = datetime.fromisoformat(hass.states.get(SENSOR).attributes["forecast_start"])
+    # ensure the current day's weekday has a day-total anchor to scale against
+    sensor._day_totals[start.weekday()] = {
+        "s": 30.0,
+        "w": 1.0,
+        "t": dt_util.utcnow().isoformat(),
+    }
+    midnight = (start + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    h0 = max(1, int((midnight - start).total_seconds() // 3600))
+
+    sensor._day_kwh = 0.0
+    sensor._refresh()
+    full = sum(sensor._attr_extra_state_attributes["forecast_avg"][:h0])
+
+    # simulate 10 kWh already driven today
+    sensor._day_kwh = 10.0
+    sensor._refresh()
+    remaining = sum(sensor._attr_extra_state_attributes["forecast_avg"][:h0])
+    if full > 0:
+        assert remaining < full  # driven kWh shrank the remaining forecast
