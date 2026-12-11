@@ -61,10 +61,13 @@ series:
     type: line
     color: '#8e24aa'
     stroke_width: 2
-    yaxis_id: price
+    yaxis_id: soc
     data_generator: >
-      const s = new Date(entity.attributes.forecast_start).getTime(); return
-      (entity.attributes.soc_projection || []).map((v, i) => [s + i * 3600000, v]);
+      try {
+        const s = new Date(entity.attributes.forecast_start).getTime();
+        if (!Number.isFinite(s)) return [];
+        return (entity.attributes.soc_projection || []).map((v, i) => [s + i * 3600000, v]);
+      } catch (e) { return []; }
   - entity: sensor.energi_data_service
     name: Price
     type: line
@@ -73,25 +76,27 @@ series:
     stroke_width: 1
     yaxis_id: price
     data_generator: >
-      const out = [];
-      for (const key of ['raw_today', 'raw_tomorrow', 'forecast']) {
-        for (const p of (entity.attributes[key] || [])) {
-          const v = parseFloat(p.price ?? p.value);
-          const t = new Date(p.hour ?? p.start).getTime();
-          if (Number.isFinite(v) && Number.isFinite(t)) out.push([t, v]);
+      try {
+        const out = [];
+        for (const key of ['raw_today', 'raw_tomorrow', 'forecast']) {
+          for (const p of (entity.attributes[key] || [])) {
+            if (!p || typeof p !== 'object') continue;
+            const v = parseFloat(p.price != null ? p.price : p.value);
+            const t = new Date(p.hour != null ? p.hour : p.start).getTime();
+            if (Number.isFinite(v) && Number.isFinite(t)) out.push([t, v]);
+          }
         }
-      }
-      out.sort((a, b) => a[0] - b[0]);
-      // EDS only publishes today+tomorrow: hold the last known price flat
-      // for the rest of the 7d window (same fallback the planner uses).
-      let lastV = parseFloat(entity.state);
-      let lastT = new Date().setMinutes(0, 0, 0);
-      if (out.length) { lastT = out[out.length - 1][0]; lastV = out[out.length - 1][1]; }
-      if (Number.isFinite(lastV)) {
-        const end = Date.now() + 7 * 86400000;
-        for (let t = lastT + 3600000; t <= end; t += 3600000) out.push([t, lastV]);
-      }
-      return out;
+        out.sort((a, b) => a[0] - b[0]);
+        // hold the last known price flat for the rest of the 7d window
+        let lastV = parseFloat(entity.state);
+        let lastT = new Date().setMinutes(0, 0, 0);
+        if (out.length) { lastT = out[out.length - 1][0]; lastV = out[out.length - 1][1]; }
+        if (Number.isFinite(lastV)) {
+          const end = Date.now() + 7 * 86400000;
+          for (let t = lastT + 3600000; t <= end; t += 3600000) out.push([t, lastV]);
+        }
+        return out;
+      } catch (e) { return []; }
   - entity: sensor.usage_forecast
     name: Day total avg
     type: column
@@ -126,5 +131,10 @@ yaxis:
   - id: price
     opposite: true
     decimals: 2
+  - id: soc
+    opposite: true
+    min: 0
+    max: 100
+    decimals: 0
 grid_options:
   columns: full
