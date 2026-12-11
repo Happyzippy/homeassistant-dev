@@ -420,6 +420,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         if not forecast_avg:
             self._attr_native_value = "none"
             self._attr_extra_state_attributes = {
+                "forecast_start": None,
                 "charge_plan": [],
                 "windows": [],
                 "next_charge_start": None,
@@ -451,6 +452,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         )
         self._attr_native_value = plan["next_charge_start"] or "none"
         self._attr_extra_state_attributes = {
+            "forecast_start": attrs["forecast_start"],
             "charge_plan": plan["charge_plan"],
             "windows": plan["windows"],
             "next_charge_start": plan["next_charge_start"],
