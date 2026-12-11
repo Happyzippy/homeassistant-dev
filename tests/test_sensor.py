@@ -703,3 +703,28 @@ async def test_charge_plan_sensor_lp_option(hass: HomeAssistant) -> None:
     assert state is not None
     assert state.attributes["planner"] == "lp"
     assert isinstance(state.attributes["charge_plan"], list)
+
+
+async def test_lp_plan_reports_window_spans_as_windows(hass: HomeAssistant) -> None:
+    """With planner=lp, sensor.charge_plan windows are the day-anchored charge
+    windows (win_spans), not the LP's contiguous charge blocks."""
+    from custom_components.evflow.const import DEPARTURE_LEAD
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=ENTRY_DATA,
+        options={"planner": "lp", "target_soc": 80.0, "min_soc": 20.0},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    attrs = hass.states.get("sensor.charge_plan").attributes
+    assert attrs["planner"] == "lp"
+    start = datetime.fromisoformat(attrs["forecast_start"])
+    for w in attrs["windows"]:
+        a = datetime.fromisoformat(w["start"])
+        b = datetime.fromisoformat(w["end"])
+        # window starts on an hour boundary, ends 30 min before an hour
+        assert a.minute == 0 and a.second == 0
+        assert (b + DEPARTURE_LEAD).minute == 0
+        assert a >= start

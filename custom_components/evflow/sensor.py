@@ -30,6 +30,7 @@ from .const import (
     DEFAULT_MIN_SOC,
     DEFAULT_PLANNER,
     DEFAULT_TARGET_SOC,
+    DEPARTURE_LEAD,
     DOMAIN,
     FORECAST_HOURS,
     FORECAST_SURCHARGE,
@@ -572,6 +573,22 @@ class EvFlowChargePlanSensor(SensorEntity):
                 _LOGGER.warning("LP planner infeasible; falling back to heuristic")
                 plan = None
                 planner_used = PLANNER_HEURISTIC
+            else:
+                # The LP charges only inside win_spans, so report those as the
+                # windows (same shape as the heuristic planner's windows).
+                spans = window_spans(start, forecast_avg, elapsed)
+                plan["windows"] = [
+                    {
+                        "start": (start + timedelta(hours=w0)).isoformat(),
+                        "end": (
+                            start + timedelta(hours=w1) - DEPARTURE_LEAD
+                        ).isoformat(),
+                        "kwh": round(
+                            sum(plan["charge_plan"][w0 : min(w1, len(forecast_avg))]), 2
+                        ),
+                    }
+                    for w0, w1 in spans
+                ]
         if plan is None:
             plan = plan_charge(
                 start,
