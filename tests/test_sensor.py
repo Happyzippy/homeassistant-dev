@@ -447,16 +447,27 @@ async def test_three_mondays_update_rule_no_anchor(hass: HomeAssistant) -> None:
     assert sum(monday_avg) == 32.0
 
     # With anchoring applied (_refresh), that Monday day is rescaled to the
-    # decayed daily average instead
+    # decayed daily average instead; day segments are midnight-aligned (UTC)
     sensor._refresh()
     attrs = sensor._attr_extra_state_attributes
     start = datetime.fromisoformat(attrs["forecast_start"])
     avg = attrs["forecast_avg"]
-    for d in range(7):
-        if (start + timedelta(days=d)).weekday() == 0:
-            day_sum = sum(avg[d * 24 : (d + 1) * 24])
+    midnight = (start + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    h0 = max(1, int((midnight - start).total_seconds() // 3600))
+    segments = [(0, h0)] + [
+        (h0 + (d - 1) * 24, min(h0 + d * 24, len(avg)))
+        for d in range(1, 8)
+        if h0 + (d - 1) * 24 < len(avg)
+    ]
+    for a, b in segments:
+        if (start + timedelta(hours=a)).weekday() == 0:
+            day_sum = sum(avg[a:b])
             assert abs(day_sum - dt["s"] / dt["w"]) < 0.15
             break
+    else:
+        raise AssertionError("no Monday segment in forecast")
 
 
 async def test_charge_plan_sensor_created(hass: HomeAssistant) -> None:
