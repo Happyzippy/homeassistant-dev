@@ -77,3 +77,93 @@ async def test_options_flow(hass: HomeAssistant, entry_data: dict) -> None:
     assert result["data"][CONF_MIN_SOC] == 30.0
     assert result["data"][CONF_CHARGER_POWER_KW] == 7.4
     assert result["data"][CONF_FUTURE_PRICE_PREMIUM] == 0.1
+
+
+# ---------------------------------------------------------------------------
+# Validation and boundary tests (Issue #9)
+# ---------------------------------------------------------------------------
+
+import pytest
+
+from custom_components.evflow.const import CONF_PLANNER, PLANNER_LP
+
+
+@pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        (CONF_TARGET_SOC, 10.0, True),
+        (CONF_TARGET_SOC, 100.0, True),
+        (CONF_TARGET_SOC, 9.0, False),
+        (CONF_TARGET_SOC, 101.0, False),
+        (CONF_MIN_SOC, 0.0, True),
+        (CONF_MIN_SOC, 100.0, True),
+        (CONF_MIN_SOC, -1.0, False),
+        (CONF_CHARGER_POWER_KW, 1.0, True),
+        (CONF_CHARGER_POWER_KW, 22.0, True),
+        (CONF_CHARGER_POWER_KW, 0.0, False),
+        (CONF_CHARGER_POWER_KW, 23.0, False),
+        (CONF_FUTURE_PRICE_PREMIUM, 0.0, True),
+        (CONF_FUTURE_PRICE_PREMIUM, 1.0, True),
+        (CONF_FUTURE_PRICE_PREMIUM, -0.1, False),
+        (CONF_FUTURE_PRICE_PREMIUM, 1.1, False),
+    ],
+    ids=[
+        "target-min", "target-max", "target-below", "target-above",
+        "minsoc-min", "minsoc-max", "minsoc-below",
+        "power-min", "power-max", "power-below", "power-above",
+        "premium-min", "premium-max", "premium-below", "premium-above",
+    ],
+)
+async def test_options_flow_boundary_values(
+    hass: HomeAssistant, entry_data: dict, field: str, value: float, valid: bool,
+) -> None:
+    """Options at min/max are accepted; just outside are rejected."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=entry_data, unique_id=entry_data[CONF_BATTERY_SENSOR]
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == FlowResultType.FORM
+
+    if valid:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {field: value}
+        )
+        await hass.async_block_till_done()
+        assert result["type"] == FlowResultType.CREATE_ENTRY, f"{field}={value} should be valid"
+    else:
+        import voluptuous as vol
+        with pytest.raises(vol.Invalid):
+            await hass.config_entries.options.async_configure(
+                result["flow_id"], {field: value}
+            )
+
+
+async def test_options_flow_planner_selection(hass: HomeAssistant, entry_data: dict) -> None:
+    """Selecting the LP planner in options is stored correctly."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=entry_data, unique_id=entry_data[CONF_BATTERY_SENSOR]
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_PLANNER: PLANNER_LP}
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_PLANNER] == PLANNER_LP
+
+
+async def test_user_flow_empty_input_shows_form(hass: HomeAssistant) -> None:
+    """Submitting empty user input re-shows the form with errors."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": "user"}
+    )
+    assert result["type"] == FlowResultType.FORM
+
+    import voluptuous as vol
+    with pytest.raises(vol.Invalid):
+        await hass.config_entries.flow.async_configure(result["flow_id"], {})

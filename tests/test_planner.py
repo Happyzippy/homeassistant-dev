@@ -676,3 +676,23 @@ class TestBucketKeyEdges:
         from custom_components.evflow.sensor import _bucket_key
         t = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)  # Thursday
         assert _bucket_key(t) == "3-23"
+
+
+# ---------------------------------------------------------------------------
+# Error-handling path tests (Issue #5)
+# ---------------------------------------------------------------------------
+
+
+def test_lp_planner_raises_on_infeasible() -> None:
+    """plan_charge_lp raises RuntimeError when the LP is truly infeasible."""
+    pytest.importorskip("scipy")
+    from custom_components.evflow.planner import plan_charge_lp
+
+    avg = [0.0] * 48
+    avg[0] = 200.0  # impossible: 200 kWh in one hour with 77 kWh battery
+    prices = [1.0] * 48
+    with pytest.raises(RuntimeError, match="LP infeasible"):
+        plan_charge_lp(
+            datetime(2026, 12, 15, tzinfo=UTC),
+            avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0,
+        )

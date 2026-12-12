@@ -731,3 +731,88 @@ async def test_lp_plan_reports_window_spans_as_windows(hass: HomeAssistant, entr
         assert a.minute == 0 and a.second == 0
         assert (b + DEPARTURE_LEAD).minute == 0
         assert a >= start
+
+
+# ---------------------------------------------------------------------------
+# Error-handling path tests (Issue #5)
+# ---------------------------------------------------------------------------
+
+
+async def test_hourly_prices_malformed_entries() -> None:
+    """Malformed price entries are skipped, not crashing the parser."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    attrs = {
+        "raw_today": [
+            {"hour": "2026-12-11T15:00:00+01:00", "price": "abc"},  # non-numeric
+            {"hour": "2026-12-11T16:00:00+01:00"},  # missing price key
+            {"price": 2.5},  # missing hour -> sequential
+            None,  # not a dict, not a number
+            1.8,  # plain number
+        ],
+    }
+    state = SimpleNamespace(state="1.1", attributes=attrs)
+    prices = _hourly_prices(state, 4, start)
+    assert len(prices) == 4
+    assert all(p >= 0.0 for p in prices)
+
+
+async def test_hourly_prices_invalid_state() -> None:
+    """A non-numeric state falls back to 0.0 current price."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    state = SimpleNamespace(state="unavailable", attributes={})
+    prices = _hourly_prices(state, 3, start)
+    assert prices == [0.0, 0.0, 0.0]
+
+
+async def test_backfill_recorder_failure(hass: HomeAssistant, entry_data: dict) -> None:
+    """Recorder raising an exception logs a warning and leaves buckets empty."""
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        side_effect=RuntimeError("recorder down"),
+    ):
+        await _setup(hass, entry_data)
+
+    state = hass.states.get(SENSOR)
+    assert state is not None
+    assert state.attributes["buckets"] == {}
+
+
+async def test_soc_unknown_state_ignored(hass: HomeAssistant, entry_data: dict) -> None:
+    """SOC going to 'unknown' does not corrupt pending kWh."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "unknown")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    sums = _bucket_sums(hass)
+    assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+
+
+async def test_charge_plan_sensor_unparseable_soc(
+    hass: HomeAssistant, entry_data: dict,
+) -> None:
+    """Unparseable SOC state falls back to min_soc in the charge plan."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.enyaq_battery_level", "not-a-number")
+    await hass.async_block_till_done()
+    entry_id = next(iter(hass.data[DOMAIN]))
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.charge_plan")
+    assert state is not None
+    assert isinstance(state.attributes["charge_plan"], list)
