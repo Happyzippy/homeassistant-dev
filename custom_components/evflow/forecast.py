@@ -209,6 +209,7 @@ class BackfillResult:
 def backfill_from_states(
     states: list[tuple[datetime, float]],
     now: datetime,
+    capacity_kwh: float = BATTERY_CAPACITY_KWH,
 ) -> BackfillResult:
     """Seed buckets and day stats from a sorted list of (timestamp, soc) pairs.
 
@@ -224,7 +225,7 @@ def backfill_from_states(
     for t, soc in states:
         if prev is not None:
             hour = t.replace(minute=0, second=0, microsecond=0)
-            kwh = (prev - soc) / 100 * BATTERY_CAPACITY_KWH
+            kwh = (prev - soc) / 100 * capacity_kwh
             kwh = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, kwh))
             hourly[hour] = hourly.get(hour, 0.0) + kwh
         prev = soc

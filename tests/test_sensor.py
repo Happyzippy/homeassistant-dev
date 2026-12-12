@@ -67,6 +67,29 @@ async def test_hourly_usage_recorded_in_bucket(
     assert any(s == pytest.approx(0.10 * BATTERY_CAPACITY_KWH) for s in sums)
 
 
+async def test_custom_capacity_changes_recorded_kwh(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """A custom battery_capacity_kwh option scales SOC-to-kWh conversion."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=entry_data, options={"battery_capacity_kwh": 40.0}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    sums = _bucket_sums(hass)
+    assert any(s == pytest.approx(0.10 * 40.0) for s in sums)
+
+
 async def test_backfill_from_history(
     hass: HomeAssistant, entry_data: dict
 ) -> None:

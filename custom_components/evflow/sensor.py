@@ -18,7 +18,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    BATTERY_CAPACITY_KWH,
+    CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
     CONF_CHARGER_POWER_KW,
     CONF_FUTURE_PRICE_PREMIUM,
@@ -26,6 +26,7 @@ from .const import (
     CONF_PLANNER,
     CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
+    DEFAULT_BATTERY_CAPACITY_KWH,
     DEFAULT_CHARGER_POWER_KW,
     DEFAULT_FUTURE_PRICE_PREMIUM,
     DEFAULT_MIN_SOC,
@@ -80,6 +81,9 @@ class EvFlowUsageForecastSensor(SensorEntity):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self._hass = hass
         self._battery_sensor = entry.data[CONF_BATTERY_SENSOR]
+        self._capacity_kwh = entry.options.get(
+            CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH
+        )
         self._attr_unique_id = f"{entry.entry_id}_usage_forecast"
         self._store: Store = Store(hass, 1, f"{DOMAIN}_{entry.entry_id}")
         # bucket key -> {"s": sum, "w": weight, "M": max, "t": iso}
@@ -179,7 +183,7 @@ class EvFlowUsageForecastSensor(SensorEntity):
             ),
             key=lambda x: x[0],
         )
-        bf = backfill_from_states(states, dt_util.utcnow())
+        bf = backfill_from_states(states, dt_util.utcnow(), self._capacity_kwh)
         self._buckets = bf.buckets
         self._day_totals = bf.day_totals
         self._day_max = bf.day_max
@@ -195,7 +199,7 @@ class EvFlowUsageForecastSensor(SensorEntity):
             return
         soc = float(new_state.state)
         if self._prev_soc is not None:
-            self._pending_kwh += (self._prev_soc - soc) / 100 * BATTERY_CAPACITY_KWH
+            self._pending_kwh += (self._prev_soc - soc) / 100 * self._capacity_kwh
         self._prev_soc = soc
 
     @callback
@@ -439,6 +443,9 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._target_soc = opts.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC)
         self._min_soc = opts.get(CONF_MIN_SOC, DEFAULT_MIN_SOC)
         self._charger_kw = opts.get(CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW)
+        self._capacity_kwh = opts.get(
+            CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH
+        )
         self._price_premium = opts.get(
             CONF_FUTURE_PRICE_PREMIUM, DEFAULT_FUTURE_PRICE_PREMIUM
         )
@@ -552,7 +559,7 @@ class EvFlowChargePlanSensor(SensorEntity):
                     soc,
                     self._min_soc,
                     self._charger_kw,
-                    BATTERY_CAPACITY_KWH,
+                    self._capacity_kwh,
                     0.25,
                     self._target_soc,
                     day_max,
@@ -588,7 +595,7 @@ class EvFlowChargePlanSensor(SensorEntity):
                 self._target_soc,
                 self._min_soc,
                 self._charger_kw,
-                BATTERY_CAPACITY_KWH,
+                self._capacity_kwh,
                 spans,
                 elapsed=elapsed,
             )

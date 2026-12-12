@@ -5,6 +5,7 @@
         "title": "EV Flow setup",
         "description": "Select your car battery sensor and electricity price sensor.",
         "data": {
+          "name": "Car name",
           "battery_sensor": "Car battery sensor (%)",
           "price_sensor": "Electricity price sensor"
         }
@@ -20,9 +21,10 @@
         "title": "EV Flow charging options",
         "description": "Charging targets and charger limit for the charge plan.",
         "data": {
-          "target_soc": "Target SOC before departure (%)",
-          "min_soc": "Minimum SOC floor (%)",
+          "target_soc": "Comfort SOC (%)",
+          "min_soc": "Safety floor (%)",
           "charger_power_kw": "Charger power limit (kW)",
+          "battery_capacity_kwh": "Usable battery capacity (kWh)",
           "future_price_premium": "Additive premium on prices per day ahead (DKK/kWh, 0 = off)",
           "planner": "Charge planner (LP needs scipy)"
         }

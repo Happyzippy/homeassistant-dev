@@ -7,6 +7,9 @@ DOMAIN = "evflow"
 # Config entry keys
 CONF_BATTERY_SENSOR = "battery_sensor"
 CONF_PRICE_SENSOR = "price_sensor"
+CONF_NAME = "name"
+
+DEFAULT_NAME = "EV Flow"
 
 # Charging plan options (entry.options, with defaults below)
 CONF_TARGET_SOC = "target_soc"
@@ -14,9 +17,11 @@ CONF_MIN_SOC = "min_soc"
 CONF_CHARGER_POWER_KW = "charger_power_kw"
 CONF_FUTURE_PRICE_PREMIUM = "future_price_premium"
 CONF_PLANNER = "planner"
+CONF_BATTERY_CAPACITY_KWH = "battery_capacity_kwh"
 PLANNER_HEURISTIC = "heuristic"
 PLANNER_LP = "lp"
 DEFAULT_PLANNER = PLANNER_HEURISTIC
+DEFAULT_BATTERY_CAPACITY_KWH = 77.0
 DEFAULT_TARGET_SOC = 80.0
 DEFAULT_MIN_SOC = 20.0
 DEFAULT_CHARGER_POWER_KW = 11.0
@@ -40,8 +45,9 @@ DEPARTURE_LEAD = timedelta(minutes=30)
 # departure deadline.
 POST_MIDNIGHT_GRACE_HOURS = 3
 
-# Enyaq usable battery capacity (kWh) — converts SOC % to kWh
-BATTERY_CAPACITY_KWH = 77.0
+# Default usable battery capacity (kWh) — converts SOC % to kWh.
+# Per-entry override lives in entry.options[CONF_BATTERY_CAPACITY_KWH].
+BATTERY_CAPACITY_KWH = DEFAULT_BATTERY_CAPACITY_KWH
 
 # Hourly forecast: 7 days x 24 hours
 FORECAST_HOURS = 168
