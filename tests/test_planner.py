@@ -12,8 +12,8 @@ from custom_components.evflow.planner import (
     window_spans,
 )
 
-START = datetime(2026, 1, 5, 6, 0, tzinfo=UTC)  # a Monday 06:00 UTC
-CAPACITY = 77.0
+from .conftest import TEST_CAPACITY as CAPACITY
+from .conftest import TEST_START as START
 
 
 def _avg_with_trips(trips: dict[int, float], n: int = 168) -> list[float]:
@@ -87,7 +87,7 @@ def test_plan_respects_min_soc_floor_first() -> None:
     plan = plan_charge(START, avg, {}, prices, 10.0, 10.0, 20.0, 11.0, CAPACITY)
     # (20-10)% of 77 = 7.7 kWh deficit, cheapest free hour is hour 3
     assert plan["charge_plan"][3] == 7.7
-    assert abs(sum(plan["charge_plan"]) - 7.7) < 0.05
+    assert sum(plan["charge_plan"]) == pytest.approx(7.7)
 
 
 def test_plan_days_align_to_utc_midnight() -> None:
@@ -152,9 +152,11 @@ def test_soc_projection_follows_plan_and_usage() -> None:
     total = sum(plan["charge_plan"])
     assert soc[0] == 50.0
     # 11 kWh charged in hour 18 -> +14.3% at hour 19
-    assert abs(soc[19] - (50.0 + 11.0 / CAPACITY * 100)) < 0.1
+    assert soc[19] == pytest.approx(50.0 + 11.0 / CAPACITY * 100, abs=0.05)
     # all planned charge in, then the 10 kWh trip in hour 32 -> -13.0% at hour 33
-    assert abs(soc[33] - (50.0 + total / CAPACITY * 100 - 10.0 / CAPACITY * 100)) < 0.2
+    assert soc[33] == pytest.approx(
+        50.0 + total / CAPACITY * 100 - 10.0 / CAPACITY * 100, abs=0.05
+    )
 
 
 def test_plan_respects_charger_cap() -> None:
@@ -182,7 +184,7 @@ def test_nightly_charges_to_target_in_window() -> None:
             assert c <= 11.0 + 1e-9
         else:
             assert c == 0.0, f"charged outside window at hour {i}"
-    assert abs(sum(plan["charge_plan"]) - need) < 1e-6
+    assert sum(plan["charge_plan"]) == pytest.approx(need)
     assert plan["next_charge_start"] is not None
     # 00:00 local is before START, so the first chargeable window hour is the
     # next local midnight
@@ -200,7 +202,7 @@ def test_nightly_recharges_each_night_after_usage() -> None:
     )
     gap = (80.0 - 75.0) / 100 * CAPACITY  # first night fills 75 -> 80
     # second night tops the 5 kWh back up; no further usage after hour 30
-    assert abs(sum(plan["charge_plan"]) - (gap + 5.0)) < 1e-6
+    assert sum(plan["charge_plan"]) == pytest.approx(gap + 5.0)
     # charging happens in two separate nights, never outside 00:00-05:00 UTC
     nights = sorted(
         {
@@ -210,7 +212,7 @@ def test_nightly_recharges_each_night_after_usage() -> None:
         }
     )
     assert len(nights) == 2
-    assert abs(plan["soc_projection"][-1] - 80.0) < 0.2
+    assert plan["soc_projection"][-1] == pytest.approx(80.0, abs=0.2)
 
 
 def test_nightly_window_uses_local_time() -> None:
@@ -369,9 +371,9 @@ def test_soc_projection_replays_elapsed_actuals() -> None:
     )
     proj = plan["soc_projection"]
     # implied SOC at midnight = 50% + (7.7 + 7.7) kWh
-    assert abs(proj[0] - (50.0 + 15.4 / cap * 100)) < 0.2
+    assert proj[0] == pytest.approx(50.0 + 15.4 / cap * 100)
     # declines to soc_now at the current hour
-    assert abs(proj[elapsed] - 50.0) < 0.2
+    assert proj[elapsed] == pytest.approx(50.0, abs=0.2)
     # flat-then-declining sanity: proj[0] > proj[elapsed]
     assert proj[0] > proj[elapsed]
 
@@ -456,3 +458,247 @@ def test_lp_soft_floor_penalizes_ending_below_min() -> None:
         + (plan["charge_plan"][-1] - avg[-1]) / CAPACITY * 100
     )
     assert end < 20.0 or min(plan["soc_projection"]) < 20.0
+
+
+# ---------------------------------------------------------------------------
+# Parametrized edge-case tests (Issue #4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "values,expected",
+    [
+        ([0.0] * 24, []),
+        ([1.0] * 24, list(range(24))),
+        ([0.99] * 24, []),
+        ([1.0, 0.0, 1.0], [0, 2]),
+    ],
+    ids=["all-zero", "all-above", "all-below", "alternating"],
+)
+def test_trip_hours_parametrized(values: list[float], expected: list[int]) -> None:
+    """trip_hours returns exactly the indices meeting the threshold."""
+    assert trip_hours(values) == expected
+
+
+@pytest.mark.parametrize(
+    "soc_now,target_soc,min_soc,label",
+    [
+        (0.0, 80.0, 20.0, "soc-zero"),
+        (20.0, 80.0, 20.0, "soc-at-min"),
+        (80.0, 80.0, 20.0, "soc-at-target"),
+        (100.0, 80.0, 20.0, "soc-full"),
+    ],
+    ids=["soc-zero", "soc-at-min", "soc-at-target", "soc-full"],
+)
+def test_plan_charge_soc_boundaries(
+    soc_now: float, target_soc: float, min_soc: float, label: str
+) -> None:
+    """Planner handles SOC at 0%, min, target, and 100% without crashing."""
+    avg = [0.0] * 168
+    plan = plan_charge(
+        START, avg, {}, [1.0] * 168, soc_now, target_soc, min_soc, 11.0, CAPACITY
+    )
+    assert all(c >= 0.0 for c in plan["charge_plan"])
+    assert all(0.0 <= s <= 100.0 for s in plan["soc_projection"])
+    assert all(c <= 11.0 + 1e-9 for c in plan["charge_plan"])
+
+
+@pytest.mark.parametrize(
+    "elapsed",
+    [0, 6, 84, 168],
+    ids=["elapsed-0", "elapsed-6", "elapsed-84", "elapsed-full"],
+)
+def test_plan_charge_elapsed_boundaries(elapsed: int) -> None:
+    """Elapsed at 0, mid, near-end, and full horizon all produce valid plans."""
+    avg = [0.0] * 168
+    prices = [1.0] * 168
+    plan = plan_charge(
+        START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        elapsed=elapsed,
+    )
+    assert len(plan["charge_plan"]) == 168
+    assert all(0.0 <= s <= 100.0 for s in plan["soc_projection"])
+    if elapsed >= 168:
+        assert all(c == 0.0 for c in plan["charge_plan"])
+
+
+def test_plan_charge_zero_charger_power() -> None:
+    """A zero-power charger schedules nothing but does not crash."""
+    avg = [0.0] * 168
+    plan = plan_charge(START, avg, {}, [1.0] * 168, 10.0, 80.0, 20.0, 0.0, CAPACITY)
+    assert all(c == 0.0 for c in plan["charge_plan"])
+    assert plan["next_charge_start"] is None
+
+
+@pytest.mark.parametrize(
+    "trips,label",
+    [
+        ({}, "no-trips"),
+        ({0: 5.0}, "trip-at-start"),
+        ({167: 5.0}, "trip-at-end"),
+        ({6: 5.0, 30: 5.0}, "two-trips"),
+    ],
+    ids=["no-trips", "trip-at-start", "trip-at-end", "two-trips"],
+)
+def test_window_spans_parametrized(trips: dict[int, float], label: str) -> None:
+    """window_spans produces non-overlapping sorted spans within [0, n]."""
+    avg = _avg_with_trips(trips)
+    spans = window_spans(START, avg)
+    for w0, w1 in spans:
+        assert 0 <= w0 < w1 <= 168
+    for i in range(1, len(spans)):
+        assert spans[i][0] >= spans[i - 1][1]
+
+
+# ---------------------------------------------------------------------------
+# Direct unit tests for helper functions (Issue #6)
+# ---------------------------------------------------------------------------
+
+
+class TestWindowNeed:
+    """Direct tests for window_need."""
+
+    @pytest.mark.parametrize(
+        "window_usage,day_req,min_kwh,sim_soc,expected",
+        [
+            (0.0, 0.0, 0.0, 0.0, 0.0),
+            (10.0, 5.0, 3.0, 20.0, 0.0),
+            (10.0, 5.0, 3.0, 10.0, 8.0),
+            (0.0, 0.0, 15.4, 7.7, 7.7),
+        ],
+        ids=["all-zero", "covered", "deficit", "floor-only"],
+    )
+    def test_window_need_values(
+        self, window_usage: float, day_req: float, min_kwh: float,
+        sim_soc: float, expected: float,
+    ) -> None:
+        from custom_components.evflow.planner import window_need
+        assert window_need(
+            window_usage, day_req, min_kwh, sim_soc
+        ) == pytest.approx(expected)
+
+    def test_window_need_never_negative(self) -> None:
+        """window_need clamps at 0."""
+        from custom_components.evflow.planner import window_need
+        assert window_need(0.0, 0.0, 0.0, 100.0) == 0.0
+
+
+class TestChargeBlocks:
+    """Direct tests for _charge_blocks."""
+
+    def test_empty(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        assert _charge_blocks(START, []) == []
+
+    def test_all_zeros(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        assert _charge_blocks(START, [0.0] * 10) == []
+
+    def test_single_hour_block(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        charge = [0.0] * 10
+        charge[3] = 5.0
+        blocks = _charge_blocks(START, charge)
+        assert len(blocks) == 1
+        assert blocks[0]["kwh"] == 5.0
+
+    def test_full_span(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        charge = [1.0] * 5
+        blocks = _charge_blocks(START, charge)
+        assert len(blocks) == 1
+        assert blocks[0]["kwh"] == 5.0
+
+    def test_multiple_blocks(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        charge = [0.0, 3.0, 4.0, 0.0, 2.0, 0.0]
+        blocks = _charge_blocks(START, charge)
+        assert len(blocks) == 2
+        assert blocks[0]["kwh"] == 7.0
+        assert blocks[1]["kwh"] == 2.0
+
+
+class TestFillCheapest:
+    """Direct tests for _fill_cheapest."""
+
+    def test_zero_energy(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 5
+        result = _fill_cheapest(charge, [1.0] * 5, [0, 1, 2, 3, 4], 0.0, 11.0)
+        assert result == 0.0
+        assert charge == [0.0] * 5
+
+    def test_energy_exceeds_capacity(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 3
+        prices = [1.0, 1.0, 1.0]
+        result = _fill_cheapest(charge, prices, [0, 1, 2], 100.0, 11.0)
+        assert result == pytest.approx(33.0)
+        assert all(c == 11.0 for c in charge)
+
+    def test_empty_hours(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 3
+        result = _fill_cheapest(charge, [1.0] * 3, [], 10.0, 11.0)
+        assert result == 0.0
+
+    def test_cheapest_first(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 3
+        prices = [3.0, 1.0, 2.0]
+        _fill_cheapest(charge, prices, [0, 1, 2], 5.0, 11.0)
+        assert charge[1] == 5.0
+        assert charge[0] == 0.0
+        assert charge[2] == 0.0
+
+
+class TestDaytypeKey:
+    """Tests for _daytype_key timezone normalization."""
+
+    def test_weekday_vs_weekend(self) -> None:
+        from custom_components.evflow.sensor import _daytype_key
+        monday = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)  # Monday
+        saturday = datetime(2026, 1, 10, 8, 0, tzinfo=UTC)  # Saturday
+        assert _daytype_key(monday) == "w-8"
+        assert _daytype_key(saturday) == "e-8"
+
+    def test_timezone_normalization(self) -> None:
+        from custom_components.evflow.sensor import _daytype_key
+        utc = datetime(2026, 1, 5, 8, 30, tzinfo=UTC)
+        from homeassistant.util import dt as dt_util
+        local = utc.astimezone(dt_util.get_time_zone("Europe/Copenhagen"))
+        assert _daytype_key(utc) == _daytype_key(local) == "w-8"
+
+
+class TestBucketKeyEdges:
+    """Edge cases for _bucket_key."""
+
+    def test_midnight_utc(self) -> None:
+        from custom_components.evflow.sensor import _bucket_key
+        t = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
+        assert _bucket_key(t) == "0-0"
+
+    def test_year_boundary(self) -> None:
+        from custom_components.evflow.sensor import _bucket_key
+        t = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)  # Thursday
+        assert _bucket_key(t) == "3-23"
+
+
+# ---------------------------------------------------------------------------
+# Error-handling path tests (Issue #5)
+# ---------------------------------------------------------------------------
+
+
+def test_lp_planner_raises_on_infeasible() -> None:
+    """plan_charge_lp raises RuntimeError when the LP is truly infeasible."""
+    pytest.importorskip("scipy")
+    from custom_components.evflow.planner import plan_charge_lp
+
+    avg = [0.0] * 48
+    avg[0] = 200.0  # impossible: 200 kWh in one hour with 77 kWh battery
+    prices = [1.0] * 48
+    with pytest.raises(RuntimeError, match="LP infeasible"):
+        plan_charge_lp(
+            datetime(2026, 12, 15, tzinfo=UTC),
+            avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0,
+        )

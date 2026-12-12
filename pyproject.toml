@@ -7,9 +7,11 @@ dependencies = []
 [dependency-groups]
 dev = [
     "homeassistant",
+    "hypothesis",
     "matplotlib",
     "pytest",
     "pytest-asyncio",
+    "pytest-cov",
     "pytest-homeassistant-custom-component",
     "ruff>=0.17.7",
     "scipy",
@@ -18,6 +20,15 @@ dev = [
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+addopts = "--cov=custom_components/evflow --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["custom_components/evflow"]
+omit = ["tests/*"]
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
 
 [tool.ruff]
 target-version = "py314"

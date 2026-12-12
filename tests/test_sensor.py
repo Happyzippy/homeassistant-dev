@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
+import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
@@ -12,23 +13,17 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.evflow.const import (
     BATTERY_CAPACITY_KWH,
-    CONF_BATTERY_SENSOR,
-    CONF_PRICE_SENSOR,
     DOMAIN,
     FORECAST_HOURS,
     MAX_HOURLY_KWH,
     MIN_HOURLY_KWH,
 )
 
-ENTRY_DATA = {
-    CONF_BATTERY_SENSOR: "sensor.enyaq_battery_level",
-    CONF_PRICE_SENSOR: "sensor.energi_data_service",
-}
 SENSOR = "sensor.usage_forecast"
 
 
-async def _setup(hass: HomeAssistant) -> None:
-    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA)
+async def _setup(hass: HomeAssistant, entry_data: dict) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, data=entry_data)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -39,9 +34,11 @@ def _bucket_sums(hass: HomeAssistant) -> list[float]:
     return [b["s"] / b["w"] for b in state.attributes["buckets"].values()]
 
 
-async def test_forecast_sensor_created(hass: HomeAssistant) -> None:
+async def test_forecast_sensor_created(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Sensor exists with 168-point forecast attributes."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     state = hass.states.get(SENSOR)
     assert state is not None
     assert state.attributes["unit_of_measurement"] == "kWh"
@@ -49,9 +46,11 @@ async def test_forecast_sensor_created(hass: HomeAssistant) -> None:
     assert len(state.attributes["forecast_max"]) == FORECAST_HOURS
 
 
-async def test_hourly_usage_recorded_in_bucket(hass: HomeAssistant) -> None:
+async def test_hourly_usage_recorded_in_bucket(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """A 10% SOC drop within an hour records 10% of capacity as kWh."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     hass.states.async_set("sensor.enyaq_battery_level", "80")
     await hass.async_block_till_done()
 
@@ -63,10 +62,12 @@ async def test_hourly_usage_recorded_in_bucket(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
 
     sums = _bucket_sums(hass)
-    assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+    assert any(s == pytest.approx(0.10 * BATTERY_CAPACITY_KWH) for s in sums)
 
 
-async def test_backfill_from_history(hass: HomeAssistant) -> None:
+async def test_backfill_from_history(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Buckets are seeded from the battery sensor's recorder history."""
     from homeassistant.core import State
 
@@ -83,17 +84,19 @@ async def test_backfill_from_history(hass: HomeAssistant) -> None:
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     sums = _bucket_sums(hass)
-    assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+    assert any(s == pytest.approx(0.10 * BATTERY_CAPACITY_KWH) for s in sums)
 
 
-async def test_backfill_service(hass: HomeAssistant) -> None:
+async def test_backfill_service(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """The evflow.backfill service re-seeds buckets from history."""
     from homeassistant.core import State
 
-    await _setup(hass)
+    await _setup(hass, entry_data)
     assert hass.states.get(SENSOR).attributes["buckets"] == {}
 
     now = dt_util.utcnow()
@@ -112,12 +115,14 @@ async def test_backfill_service(hass: HomeAssistant) -> None:
         await hass.services.async_call(DOMAIN, "backfill", {}, blocking=True)
 
     sums = _bucket_sums(hass)
-    assert any(abs(s - 0.10 * BATTERY_CAPACITY_KWH) < 0.01 for s in sums)
+    assert any(s == pytest.approx(0.10 * BATTERY_CAPACITY_KWH) for s in sums)
 
 
-async def test_charging_is_not_counted_as_usage(hass: HomeAssistant) -> None:
+async def test_charging_is_not_counted_as_usage(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """A SOC increase (charging) records 0 usage, not a negative value."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     hass.states.async_set("sensor.enyaq_battery_level", "10")
     await hass.async_block_till_done()
     # 10% -> 90% in one hour is charging, not usage
@@ -137,7 +142,9 @@ async def test_charging_is_not_counted_as_usage(hass: HomeAssistant) -> None:
     assert all(v >= 0 for v in attrs["forecast_avg"][:elapsed])
 
 
-async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> None:
+async def test_backfill_aggregates_soc_steps_per_hour(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Multiple SOC steps within one hour form a single hourly sample."""
     from homeassistant.core import State
 
@@ -167,7 +174,7 @@ async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> No
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     state = hass.states.get(SENSOR)
     buckets = state.attributes["buckets"]
@@ -180,13 +187,15 @@ async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> No
     ]
     assert len(workday_buckets) == 5
     for b in workday_buckets:
-        assert abs(b["s"] / b["w"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
-        assert abs(b["M"] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+        assert b["s"] / b["w"] == pytest.approx(0.10 * BATTERY_CAPACITY_KWH)
+        assert b["M"] == pytest.approx(0.10 * BATTERY_CAPACITY_KWH)
 
 
-async def test_sparse_history_falls_back_to_global_avg(hass: HomeAssistant) -> None:
+async def test_sparse_history_falls_back_to_global_avg(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """With little history, empty buckets use the global average, not 0."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     hass.states.async_set("sensor.enyaq_battery_level", "80")
     await hass.async_block_till_done()
     hass.states.async_set("sensor.enyaq_battery_level", "70")
@@ -202,7 +211,9 @@ async def test_sparse_history_falls_back_to_global_avg(hass: HomeAssistant) -> N
     assert 0.0 in avg
 
 
-async def test_backfill_specific_wins_daytype_fills_gaps(hass: HomeAssistant) -> None:
+async def test_backfill_specific_wins_daytype_fills_gaps(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Buckets with >= MIN_SAMPLES keep their own value; others get day-type fill."""
     from homeassistant.core import State
 
@@ -235,21 +246,23 @@ async def test_backfill_specific_wins_daytype_fills_gaps(hass: HomeAssistant) ->
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     buckets = hass.states.get(SENSOR).attributes["buckets"]
     monday_bucket = buckets[f"0-{h}"]
     # Monday has 3 samples: keeps its own value, not blended
     assert monday_bucket["w"] == 3.0
-    assert abs(monday_bucket["s"] / monday_bucket["w"] - 7.7) < 0.01
+    assert monday_bucket["s"] / monday_bucket["w"] == pytest.approx(7.7)
     # Wednesday has no own samples: filled from workday day-type profile
     wednesday_bucket = buckets[f"2-{h}"]
     daytype_avg = (7.7 + 15.4) / 2
-    assert abs(wednesday_bucket["s"] / wednesday_bucket["w"] - daytype_avg) < 0.01
+    assert wednesday_bucket["s"] / wednesday_bucket["w"] == pytest.approx(daytype_avg)
     assert wednesday_bucket["w"] == 0.5
 
 
-async def test_backfill_min_samples_threshold(hass: HomeAssistant) -> None:
+async def test_backfill_min_samples_threshold(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """A weekday-hour with fewer than MIN_SAMPLES falls back to day-type."""
     from homeassistant.core import State
 
@@ -270,13 +283,15 @@ async def test_backfill_min_samples_threshold(hass: HomeAssistant) -> None:
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     bucket = hass.states.get(SENSOR).attributes["buckets"][f"0-{h}"]
     assert bucket["w"] == 0.5  # day-type fill, not the single sample
 
 
-async def test_backfill_max_is_clamped_too(hass: HomeAssistant) -> None:
+async def test_backfill_max_is_clamped_too(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """forecast_max never goes negative even if history contains charging jumps."""
     from homeassistant.core import State
 
@@ -293,16 +308,18 @@ async def test_backfill_max_is_clamped_too(hass: HomeAssistant) -> None:
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     state = hass.states.get(SENSOR)
     assert all(v >= 0 for v in state.attributes["forecast_max"])
     assert all(v >= 0 for v in state.attributes["forecast_avg"])
 
 
-async def test_live_updates_anchor_day_total(hass: HomeAssistant) -> None:
+async def test_live_updates_anchor_day_total(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Crossing midnight records the day's total into day_totals."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     hass.states.async_set("sensor.enyaq_battery_level", "80")
     await hass.async_block_till_done()
     hass.states.async_set("sensor.enyaq_battery_level", "70")
@@ -319,10 +336,12 @@ async def test_live_updates_anchor_day_total(hass: HomeAssistant) -> None:
     totals = hass.states.get(SENSOR).attributes["day_totals"]
     wd = (now - timedelta(hours=1)).weekday()
     assert str(wd) in totals
-    assert abs(totals[str(wd)] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+    assert totals[str(wd)] == pytest.approx(0.10 * BATTERY_CAPACITY_KWH)
 
 
-async def test_day_max_tracked(hass: HomeAssistant) -> None:
+async def test_day_max_tracked(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """day_max holds the worst observed daily total per weekday."""
     from homeassistant.core import State
 
@@ -346,14 +365,16 @@ async def test_day_max_tracked(hass: HomeAssistant) -> None:
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     attrs = hass.states.get(SENSOR).attributes
-    assert abs(attrs["day_max"]["0"] - 0.20 * BATTERY_CAPACITY_KWH) < 0.01
-    assert abs(attrs["day_totals"]["0"] - (7.7 + 7.7 + 15.4) / 3) < 0.01
+    assert attrs["day_max"]["0"] == pytest.approx(0.20 * BATTERY_CAPACITY_KWH)
+    assert attrs["day_totals"]["0"] == pytest.approx((7.7 + 7.7 + 15.4) / 3, abs=0.01)
 
 
-async def test_forecast_day_sums_match_day_totals(hass: HomeAssistant) -> None:
+async def test_forecast_day_sums_match_day_totals(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Each forecast day's avg sums to the weekday's day_totals anchor."""
     from homeassistant.core import State
 
@@ -376,7 +397,7 @@ async def test_forecast_day_sums_match_day_totals(hass: HomeAssistant) -> None:
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     attrs = hass.states.get(SENSOR).attributes
     start = attrs["forecast_start"]
@@ -396,20 +417,22 @@ async def test_forecast_day_sums_match_day_totals(hass: HomeAssistant) -> None:
     for a, b in segments:
         if (start_dt + timedelta(hours=a)).weekday() == 0:
             day_sum = sum(attrs["forecast_avg"][a:b])
-            assert abs(day_sum - attrs["day_totals"]["0"]) < 0.05
+            assert day_sum == pytest.approx(attrs["day_totals"]["0"], abs=0.05)
             break
     else:
         raise AssertionError("no Monday segment in forecast")
 
 
-async def test_three_mondays_update_rule_no_anchor(hass: HomeAssistant) -> None:
+async def test_three_mondays_update_rule_no_anchor(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Three Mondays, one trip each: 10 kWh @ 10:00, 10 @ 12:00, 12 @ 14:00.
 
     Raw update rule only (no anchoring): each (weekday, hour) bucket holds a
     single sample with w=1, so the bucket-derived Monday forecast sums to
     32 kWh, while the decayed per-day average in day_totals is ~10.78 kWh.
     """
-    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA)
+    entry = MockConfigEntry(domain=DOMAIN, data=entry_data)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -442,9 +465,9 @@ async def test_three_mondays_update_rule_no_anchor(hass: HomeAssistant) -> None:
     expected_s = 10 * lam**2 + 10 * lam + 12
     expected_w = lam**2 + lam + 1
     dt = sensor._day_totals[0]
-    assert abs(dt["s"] - expected_s) < 1e-9
-    assert abs(dt["w"] - expected_w) < 1e-9
-    assert abs(dt["s"] / dt["w"] - 10.78) < 0.01  # decayed Monday average
+    assert dt["s"] == pytest.approx(expected_s)
+    assert dt["w"] == pytest.approx(expected_w)
+    assert dt["s"] / dt["w"] == pytest.approx(10.78, abs=0.01)  # decayed Monday average
 
     # Worst-case day: the 12 kWh Monday dominates the decayed max
     assert sensor._day_max[0]["M"] == 12.0
@@ -474,15 +497,17 @@ async def test_three_mondays_update_rule_no_anchor(hass: HomeAssistant) -> None:
     for a, b in segments:
         if (start + timedelta(hours=a)).weekday() == 0:
             day_sum = sum(avg[a:b])
-            assert abs(day_sum - dt["s"] / dt["w"]) < 0.15
+            assert day_sum == pytest.approx(dt["s"] / dt["w"], abs=0.15)
             break
     else:
         raise AssertionError("no Monday segment in forecast")
 
 
-async def test_charge_plan_sensor_created(hass: HomeAssistant) -> None:
+async def test_charge_plan_sensor_created(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """The charge plan sensor exists next to the forecast sensor."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     state = hass.states.get("sensor.charge_plan")
     assert state is not None
     assert "charge_plan" in state.attributes
@@ -498,9 +523,11 @@ async def test_charge_plan_sensor_created(hass: HomeAssistant) -> None:
     assert hass.states.get("sensor.charge_plan").state == "none"
 
 
-async def test_charge_plan_follows_forecast(hass: HomeAssistant) -> None:
+async def test_charge_plan_follows_forecast(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """With a forecast trip and prices set, the plan schedules charging."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     hass.states.async_set("sensor.energi_data_service", "1.5")
     hass.states.async_set("sensor.enyaq_battery_level", "40")
     await hass.async_block_till_done()
@@ -587,7 +614,9 @@ async def test_hourly_prices_add_tariff_to_carnot_forecast() -> None:
     assert prices[9] == 0.18
 
 
-async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
+async def test_bucket_key_normalizes_timezone(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 
     from custom_components.evflow.sensor import _bucket_key
@@ -597,9 +626,11 @@ async def test_bucket_key_normalizes_timezone(hass: HomeAssistant) -> None:
     assert _bucket_key(utc) == _bucket_key(local) == "0-8"
 
 
-async def test_forgetting_factor_decays_old_samples(hass: HomeAssistant) -> None:
+async def test_forgetting_factor_decays_old_samples(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """A sample from 8 weeks ago weighs half as much (4-week half-life)."""
-    await _setup(hass)
+    await _setup(hass, entry_data)
     hass.states.async_set("sensor.enyaq_battery_level", "80")
     await hass.async_block_till_done()
     hass.states.async_set("sensor.enyaq_battery_level", "70")
@@ -612,13 +643,13 @@ async def test_forgetting_factor_decays_old_samples(hass: HomeAssistant) -> None
     await hass.async_block_till_done()
 
     state = hass.states.get(SENSOR)
+    lam = 0.5**0.25  # LAMBDA_PER_WEEK
     for b in state.attributes["buckets"].values():
-        assert b["w"] < 1.5  # 1.0 decayed to ~0.25 plus the empty interval sample
+        assert b["w"] == pytest.approx(lam**8 + 1.0)
 
 
 async def test_horizon_starts_at_midnight_with_elapsed_actuals(
-    hass: HomeAssistant,
-) -> None:
+    hass: HomeAssistant, entry_data: dict) -> None:
     """forecast_start is today's UTC midnight; elapsed hours carry actuals."""
     from homeassistant.core import State
 
@@ -640,7 +671,7 @@ async def test_horizon_starts_at_midnight_with_elapsed_actuals(
         "homeassistant.components.recorder.history.state_changes_during_period",
         new=lambda *a, **k: {"sensor.enyaq_battery_level": states},
     ):
-        await _setup(hass)
+        await _setup(hass, entry_data)
 
     attrs = hass.states.get(SENSOR).attributes
     start = datetime.fromisoformat(attrs["forecast_start"])
@@ -648,7 +679,7 @@ async def test_horizon_starts_at_midnight_with_elapsed_actuals(
     assert attrs["elapsed_hours"] == now.hour
     # the elapsed hour with the 10% drop shows the actual 7.7 kWh
     h = (hour_start - timedelta(minutes=10)).hour
-    assert abs(attrs["forecast_avg"][h] - 0.10 * BATTERY_CAPACITY_KWH) < 0.01
+    assert attrs["forecast_avg"][h] == pytest.approx(0.10 * BATTERY_CAPACITY_KWH)
     # the horizon is a whole number of days: it ends on a midnight too, so
     # the last predicted day is complete, never a half day
     assert len(attrs["forecast_avg"]) == FORECAST_HOURS
@@ -657,11 +688,13 @@ async def test_horizon_starts_at_midnight_with_elapsed_actuals(
     assert end.hour == 0 and end.minute == 0
 
 
-async def test_elapsed_actuals_scale_down_remaining_day(hass: HomeAssistant) -> None:
+async def test_elapsed_actuals_scale_down_remaining_day(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """Elapsed hours count as-is towards the day total; only the remaining
     hours are scaled to (weekday average - already driven). Driving the whole
     average day already predicts no extra trip for the rest of the day."""
-    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA)
+    entry = MockConfigEntry(domain=DOMAIN, data=entry_data)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -686,10 +719,10 @@ async def test_elapsed_actuals_scale_down_remaining_day(hass: HomeAssistant) -> 
         # elapsed hours are actuals, not rescaled
         assert avg[5] == 9.96 and avg[14] == 6.97
         # remaining hours scaled by (30 - 24.4) / (10 + 6) = 0.35
-        assert abs(avg[18] - 3.5) < 0.01
-        assert abs(avg[19] - 2.1) < 0.01
+        assert avg[18] == pytest.approx(3.5)
+        assert avg[19] == pytest.approx(2.1)
         # whole day still sums to the weekday average
-        assert abs(sum(avg[0:24]) - 30.0) < 0.05
+        assert sum(avg[0:24]) == pytest.approx(30.0, abs=0.05)
 
         # Already drove more than the average day -> no extra trip predicted
         sensor._today_usage_hourly = {h: 3.0 for h in range(15)}  # 45 kWh > 30
@@ -699,11 +732,13 @@ async def test_elapsed_actuals_scale_down_remaining_day(hass: HomeAssistant) -> 
         assert avg[5] == 3.0  # elapsed actuals untouched
 
 
-async def test_charge_plan_sensor_lp_option(hass: HomeAssistant) -> None:
+async def test_charge_plan_sensor_lp_option(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """With planner=lp the charge plan sensor uses the windowed LP planner."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data=ENTRY_DATA,
+        data=entry_data,
         options={"planner": "lp", "target_soc": 80.0, "min_soc": 20.0},
     )
     entry.add_to_hass(hass)
@@ -715,14 +750,16 @@ async def test_charge_plan_sensor_lp_option(hass: HomeAssistant) -> None:
     assert isinstance(state.attributes["charge_plan"], list)
 
 
-async def test_lp_plan_reports_window_spans_as_windows(hass: HomeAssistant) -> None:
+async def test_lp_plan_reports_window_spans_as_windows(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
     """With planner=lp, sensor.charge_plan windows are the day-anchored charge
     windows (win_spans), not the LP's contiguous charge blocks."""
     from custom_components.evflow.const import DEPARTURE_LEAD
 
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data=ENTRY_DATA,
+        data=entry_data,
         options={"planner": "lp", "target_soc": 80.0, "min_soc": 20.0},
     )
     entry.add_to_hass(hass)
@@ -738,3 +775,92 @@ async def test_lp_plan_reports_window_spans_as_windows(hass: HomeAssistant) -> N
         assert a.minute == 0 and a.second == 0
         assert (b + DEPARTURE_LEAD).minute == 0
         assert a >= start
+
+
+# ---------------------------------------------------------------------------
+# Error-handling path tests (Issue #5)
+# ---------------------------------------------------------------------------
+
+
+async def test_hourly_prices_malformed_entries() -> None:
+    """Malformed price entries are skipped, not crashing the parser."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    attrs = {
+        "raw_today": [
+            {"hour": "2026-12-11T15:00:00+01:00", "price": "abc"},  # non-numeric
+            {"hour": "2026-12-11T16:00:00+01:00"},  # missing price key
+            {"price": 2.5},  # missing hour -> sequential
+            None,  # not a dict, not a number
+            1.8,  # plain number
+        ],
+    }
+    state = SimpleNamespace(state="1.1", attributes=attrs)
+    prices = _hourly_prices(state, 4, start)
+    assert len(prices) == 4
+    assert all(p >= 0.0 for p in prices)
+
+
+async def test_hourly_prices_invalid_state() -> None:
+    """A non-numeric state falls back to 0.0 current price."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    state = SimpleNamespace(state="unavailable", attributes={})
+    prices = _hourly_prices(state, 3, start)
+    assert prices == [0.0, 0.0, 0.0]
+
+
+async def test_backfill_recorder_failure(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """Recorder raising an exception logs a warning and leaves buckets empty."""
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        side_effect=RuntimeError("recorder down"),
+    ):
+        await _setup(hass, entry_data)
+
+    state = hass.states.get(SENSOR)
+    assert state is not None
+    assert state.attributes["buckets"] == {}
+
+
+async def test_soc_unknown_state_ignored(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """SOC going to 'unknown' does not corrupt pending kWh."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "unknown")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    sums = _bucket_sums(hass)
+    assert any(s == pytest.approx(0.10 * BATTERY_CAPACITY_KWH) for s in sums)
+
+
+async def test_charge_plan_sensor_unparseable_soc(
+    hass: HomeAssistant, entry_data: dict,
+) -> None:
+    """Unparseable SOC state falls back to min_soc in the charge plan."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.enyaq_battery_level", "not-a-number")
+    await hass.async_block_till_done()
+    entry_id = next(iter(hass.data[DOMAIN]))
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.charge_plan")
+    assert state is not None
+    assert isinstance(state.attributes["charge_plan"], list)
