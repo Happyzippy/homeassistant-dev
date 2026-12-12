@@ -8,7 +8,7 @@ from typing import cast
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import (
     async_track_state_change_event,
@@ -42,6 +42,9 @@ from .const import (
     PLANNER_LP,
 )
 from .forecast import (
+    Bucket,
+    DayMax,
+    DayTotal,
     backfill_from_states,
     compute_forecast,
     record_day_max,
@@ -50,7 +53,7 @@ from .forecast import (
 )
 from .forecast import bucket_key as _bucket_key
 from .forecast import daytype_key as _daytype_key  # noqa: F401  (re-export)
-from .planner import plan_charge, plan_charge_lp, window_spans
+from .planner import PlanResult, plan_charge, plan_charge_lp, window_spans
 from .schemas import ForecastAttributes, PlanAttributes, WindowsAttributes
 
 _LOGGER = logging.getLogger(__name__)
@@ -80,9 +83,9 @@ class EvFlowUsageForecastSensor(SensorEntity):
         self._attr_unique_id = f"{entry.entry_id}_usage_forecast"
         self._store: Store = Store(hass, 1, f"{DOMAIN}_{entry.entry_id}")
         # bucket key -> {"s": sum, "w": weight, "M": max, "t": iso}
-        self._buckets: dict[str, dict] = {}
-        self._day_totals: dict[int, dict] = {}  # weekday -> {"s","w","t"}
-        self._day_max: dict[int, dict] = {}  # weekday -> {"M","t"}
+        self._buckets: dict[str, Bucket] = {}
+        self._day_totals: dict[int, DayTotal] = {}  # weekday -> {"s","w","t"}
+        self._day_max: dict[int, DayMax] = {}  # weekday -> {"M","t"}
         self._pending_kwh = 0.0
         self._day_usage_kwh = 0.0
         self._today_usage_hourly: dict[int, float] = {}  # UTC hour -> actual kWh today
@@ -253,7 +256,7 @@ class EvFlowUsageForecastSensor(SensorEntity):
         self._attr_extra_state_attributes = forecast_attrs
 
 
-def _hourly_prices(state, n: int, start: datetime) -> list[float]:
+def _hourly_prices(state: State | None, n: int, start: datetime) -> list[float]:
     """Best-effort list of n hourly prices from the price sensor.
 
     Uses the price series attributes (raw_today/raw_tomorrow for actuals,
@@ -337,7 +340,10 @@ class EvFlowChargeWindowsSensor(SensorEntity):
     _attr_icon = "mdi:clock-outline"
 
     def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, forecast_sensor
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        forecast_sensor: EvFlowUsageForecastSensor,
     ) -> None:
         self._hass = hass
         self._forecast_sensor = forecast_sensor
@@ -358,7 +364,7 @@ class EvFlowChargeWindowsSensor(SensorEntity):
         self._recalc()
 
     @callback
-    def _on_change(self, event_or_now) -> None:
+    def _on_change(self, event_or_now: Event | datetime) -> None:
         """Recompute the windows."""
         self._recalc()
         self.async_write_ha_state()
@@ -415,7 +421,11 @@ class EvFlowChargePlanSensor(SensorEntity):
     _attr_icon = "mdi:ev-station"
 
     def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, forecast_sensor, windows_sensor
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        forecast_sensor: EvFlowUsageForecastSensor,
+        windows_sensor: EvFlowChargeWindowsSensor,
     ) -> None:
         self._hass = hass
         self._forecast_sensor = forecast_sensor
@@ -458,7 +468,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._recalc()
 
     @callback
-    def _on_change(self, event_or_now) -> None:
+    def _on_change(self, event_or_now: Event | datetime) -> None:
         """Recompute the plan."""
         self._recalc()
         self.async_write_ha_state()
@@ -525,7 +535,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         except TypeError, ValueError:
             soc = self._min_soc
         elapsed = attrs.get("elapsed_hours", 0)
-        plan: dict | None = None
+        plan: PlanResult | None = None
         planner_used = PLANNER_HEURISTIC if self._planner != PLANNER_LP else PLANNER_LP
         if self._planner == PLANNER_LP:
             # LP constrained to the charge windows from the charge-windows

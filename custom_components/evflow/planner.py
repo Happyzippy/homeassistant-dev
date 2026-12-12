@@ -9,6 +9,7 @@ in each of the next FORECAST_HOURS hours.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import TypedDict
 from zoneinfo import ZoneInfo
 
 from .const import (
@@ -16,6 +17,16 @@ from .const import (
     POST_MIDNIGHT_GRACE_HOURS,
     TRIP_THRESHOLD_KWH,
 )
+from .schemas import PlanWindow
+
+
+class PlanResult(TypedDict):
+    """Output of the planner functions — the charge plan plus window metadata."""
+
+    charge_plan: list[float]
+    windows: list[PlanWindow]
+    next_charge_start: str | None
+    soc_projection: list[float]
 
 
 def trip_hours(forecast_avg: list[float]) -> list[int]:
@@ -50,10 +61,10 @@ def _fill_cheapest(
     return energy_kwh - remaining
 
 
-def _charge_blocks(start: datetime, charge: list[float]) -> list[dict]:
+def _charge_blocks(start: datetime, charge: list[float]) -> list[PlanWindow]:
     """Contiguous charge_plan runs as {"start", "end", "kwh"} window dicts."""
     n = len(charge)
-    blocks: list[dict] = []
+    blocks: list[PlanWindow] = []
     i = 0
     while i < n:
         if charge[i] > 1e-6:
@@ -163,7 +174,7 @@ def plan_charge(
     capacity_kwh: float,
     win_spans: list[tuple[int, int]],
     elapsed: int = 0,
-) -> dict:
+) -> PlanResult:
     """Plan charging over the forecast horizon.
 
     ``win_spans`` are the charge-window hour spans (as from window_spans,
@@ -193,7 +204,7 @@ def plan_charge(
     usage = [0.0 if i < elapsed else v for i, v in enumerate(forecast_avg)]
 
     charge = [0.0] * n
-    windows: list[dict] = []
+    windows: list[PlanWindow] = []
 
     # Elapsed hours are history: never chargeable. Hours with forecast
     # usage are never charge hours either.
@@ -283,7 +294,7 @@ def plan_charge_nightly(
     window: tuple[int, int] = (0, 5),
     tz: ZoneInfo | None = None,
     elapsed: int = 0,
-) -> dict:
+) -> PlanResult:
     """Comparison planner: every night, charge in [window) until target SOC.
 
     Window hours are local hour-of-day in ``tz`` (default UTC). Charging stops
@@ -349,7 +360,7 @@ def plan_charge_lp(
     elapsed: int = 0,
     *,
     win_spans: list[tuple[int, int]],
-) -> dict:
+) -> PlanResult:
     """LP planner: true cost minimum over the horizon via scipy.linprog.
 
     Variables: charge[i] (kWh in hour i), soc[i] (percent at the start of
@@ -403,8 +414,8 @@ def plan_charge_lp(
         c[i_c + i] = soft_ceil * capacity_kwh / 100.0
 
     # soc[i+1] - soc[i] - cap_pct * charge[i] = -cap_pct * usage[i]
-    a_eq = []
-    b_eq = []
+    a_eq: list[list[float]] = []
+    b_eq: list[float] = []
     for i in range(n):
         row = [0.0] * nv
         row[i] = -cap_pct
@@ -431,8 +442,8 @@ def plan_charge_lp(
         if req > target_kwh:
             for i in range(w0, min(w1, n)):
                 ceil_level[i] = 100.0
-    a_ub = []
-    b_ub = []
+    a_ub: list[list[float]] = []
+    b_ub: list[float] = []
     for i in range(n):
         row = [0.0] * nv
         row[n + i] = 1.0
@@ -446,7 +457,7 @@ def plan_charge_lp(
         a_ub.append(row)
         b_ub.append(-soft_floor_level)
 
-    def build_bounds(floor: float) -> list:
+    def build_bounds(floor: float) -> list[tuple[float, float]]:
         # elapsed hours are history: never chargeable; when win_spans is
         # given, charging is only allowed inside those windows
         in_window = [False] * n
