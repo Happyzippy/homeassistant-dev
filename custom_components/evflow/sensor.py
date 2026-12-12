@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
@@ -44,6 +45,7 @@ from .const import (
     PLANNER_LP,
 )
 from .planner import plan_charge, plan_charge_lp, window_spans
+from .schemas import ForecastAttributes, PlanAttributes, WindowsAttributes
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -397,7 +399,7 @@ class EvFlowUsageForecastSensor(SensorEntity):
             if current and current["w"] > 0
             else 0.0
         )
-        self._attr_extra_state_attributes = {
+        forecast_attrs: ForecastAttributes = {
             "forecast_start": start.isoformat(),
             "elapsed_hours": elapsed,
             "forecast_avg": avg,
@@ -407,6 +409,7 @@ class EvFlowUsageForecastSensor(SensorEntity):
             },
             "day_max": {str(k): round(v["M"], 2) for k, v in self._day_max.items()},
         }
+        self._attr_extra_state_attributes = forecast_attrs
 
 
 def _hourly_prices(state, n: int, start: datetime) -> list[float]:
@@ -484,7 +487,8 @@ class EvFlowChargeWindowsSensor(SensorEntity):
     window from arrival home to the day's first departure. State is the ISO
     time of the next window's start (or "none"); attributes carry the window
     spans as {"start", "end"} ISO pairs plus next_window_start. The charge
-    plan sensor consumes these attributes as its planning input.
+    plan sensor consumes these attributes (via the state machine) as its
+    planning input.
     """
 
     _attr_has_entity_name = True
@@ -520,15 +524,19 @@ class EvFlowChargeWindowsSensor(SensorEntity):
 
     def _recalc(self) -> None:
         """Compute window spans from the current forecast."""
-        attrs = self._forecast_sensor._attr_extra_state_attributes or {}
+        state = self._hass.states.get(self._forecast_sensor.entity_id)
+        attrs = cast(ForecastAttributes, state.attributes) if state is not None else {}
         forecast_avg = attrs.get("forecast_avg") or []
         if not forecast_avg:
             self._attr_native_value = "none"
-            self._attr_extra_state_attributes = {
-                "forecast_start": None,
-                "windows": [],
-                "next_window_start": None,
-            }
+            self._attr_extra_state_attributes = cast(
+                WindowsAttributes,
+                {
+                    "forecast_start": None,
+                    "windows": [],
+                    "next_window_start": None,
+                },
+            )
             return
         start = datetime.fromisoformat(attrs["forecast_start"])
         elapsed = attrs.get("elapsed_hours", 0)
@@ -542,11 +550,12 @@ class EvFlowChargeWindowsSensor(SensorEntity):
         ]
         next_start = windows[0]["start"] if windows else None
         self._attr_native_value = next_start or "none"
-        self._attr_extra_state_attributes = {
+        windows_attrs: WindowsAttributes = {
             "forecast_start": attrs["forecast_start"],
             "windows": windows,
             "next_window_start": next_start,
         }
+        self._attr_extra_state_attributes = windows_attrs
 
 
 class EvFlowChargePlanSensor(SensorEntity):
@@ -556,7 +565,8 @@ class EvFlowChargePlanSensor(SensorEntity):
     State is the ISO time of the next planned charge start (or "none").
     Attributes carry the 168-hour charge_plan (kWh/h) and the charge
     windows with their deadlines. Windows are an input here: the sensor
-    reads them from the charge-windows sensor and never detects them itself.
+    reads them from the charge-windows sensor's state-machine attributes
+    and never detects them itself.
     """
 
     _attr_has_entity_name = True
@@ -618,7 +628,10 @@ class EvFlowChargePlanSensor(SensorEntity):
         The plan never detects windows itself: it parses the {start, end} ISO
         pairs back into (w0, w1) hour indices relative to the forecast start.
         """
-        wattrs = self._windows_sensor._attr_extra_state_attributes or {}
+        wstate = self._hass.states.get(self._windows_sensor.entity_id)
+        wattrs = (
+            cast(WindowsAttributes, wstate.attributes) if wstate is not None else {}
+        )
         spans: list[tuple[int, int]] = []
         for w in wattrs.get("windows") or []:
             w0 = int(
@@ -632,17 +645,23 @@ class EvFlowChargePlanSensor(SensorEntity):
 
     def _recalc(self) -> None:
         """Run the planner over the current forecast, windows, prices, and SOC."""
-        attrs = self._forecast_sensor._attr_extra_state_attributes or {}
+        fstate = self._hass.states.get(self._forecast_sensor.entity_id)
+        attrs = (
+            cast(ForecastAttributes, fstate.attributes) if fstate is not None else {}
+        )
         forecast_avg = attrs.get("forecast_avg") or []
         day_max_raw = attrs.get("day_max") or {}
         if not forecast_avg:
             self._attr_native_value = "none"
-            self._attr_extra_state_attributes = {
-                "forecast_start": None,
-                "charge_plan": [],
-                "windows": [],
-                "next_charge_start": None,
-            }
+            self._attr_extra_state_attributes = cast(
+                PlanAttributes,
+                {
+                    "forecast_start": None,
+                    "charge_plan": [],
+                    "windows": [],
+                    "next_charge_start": None,
+                },
+            )
             return
         day_max = {int(k): float(v) for k, v in day_max_raw.items()}
         start = datetime.fromisoformat(attrs["forecast_start"])
@@ -721,7 +740,7 @@ class EvFlowChargePlanSensor(SensorEntity):
                 elapsed=elapsed,
             )
         self._attr_native_value = plan["next_charge_start"] or "none"
-        self._attr_extra_state_attributes = {
+        plan_attrs: PlanAttributes = {
             "forecast_start": attrs["forecast_start"],
             "charge_plan": plan["charge_plan"],
             "soc_projection": plan["soc_projection"],
@@ -732,6 +751,7 @@ class EvFlowChargePlanSensor(SensorEntity):
             "charger_power_kw": self._charger_kw,
             "planner": planner_used,
         }
+        self._attr_extra_state_attributes = plan_attrs
 
 
 async def async_setup_entry(
