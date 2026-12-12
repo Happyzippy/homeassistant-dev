@@ -548,7 +548,11 @@ async def test_charge_plan_follows_forecast(
     forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
     forecast._day_max[trip.weekday()] = {"M": 30.0, "t": now.isoformat()}
     forecast._refresh()
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
     windows_sensor._recalc()
+    windows_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
     plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
@@ -1028,6 +1032,8 @@ async def test_charge_plan_none_when_forecast_empty(
     forecast = hass.data[DOMAIN][entry_id]
     plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
     forecast._attr_extra_state_attributes = {}
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
     plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
@@ -1063,7 +1069,11 @@ async def test_charge_plan_lp_falls_back_to_heuristic_on_runtime_error(
     trip = now + timedelta(hours=30)
     forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
     forecast._refresh()
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
     windows_sensor._recalc()
+    windows_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
 
     with patch(
         "custom_components.evflow.sensor.plan_charge_lp",
@@ -1133,12 +1143,14 @@ async def test_charge_windows_follows_forecast_trips(
                 f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1)
             )
         forecast._refresh()
-        windows_sensor._recalc()
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
+    windows_sensor._recalc()
     windows_sensor.async_write_ha_state()
     await hass.async_block_till_done()
 
     state = hass.states.get("sensor.charge_windows")
-    fattrs = forecast._attr_extra_state_attributes
+    fattrs = hass.states.get(SENSOR).attributes
     start = datetime.fromisoformat(fattrs["forecast_start"])
     spans = window_spans(start, fattrs["forecast_avg"], fattrs["elapsed_hours"])
     expected = [
@@ -1164,6 +1176,8 @@ async def test_charge_windows_none_when_forecast_empty(
     forecast = hass.data[DOMAIN][entry_id]
     windows_sensor = hass.data[DOMAIN][f"{entry_id}_windows"]
     forecast._attr_extra_state_attributes = {}
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
     windows_sensor._recalc()
     windows_sensor.async_write_ha_state()
     await hass.async_block_till_done()
@@ -1193,8 +1207,10 @@ async def test_plan_sensor_consumes_windows_sensor_attrs(
     forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
     forecast._day_max[trip.weekday()] = {"M": 30.0, "t": now.isoformat()}
     forecast._refresh()
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
 
-    fattrs = forecast._attr_extra_state_attributes
+    fattrs = hass.states.get(SENSOR).attributes
     start = datetime.fromisoformat(fattrs["forecast_start"])
     # Restrict the published windows to hours 40..50 of the horizon
     custom = [
@@ -1208,6 +1224,8 @@ async def test_plan_sensor_consumes_windows_sensor_attrs(
         "windows": custom,
         "next_window_start": custom[0]["start"],
     }
+    windows_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
     assert plan_sensor._window_spans(start) == [(40, 50)]
 
     plan_sensor._recalc()
