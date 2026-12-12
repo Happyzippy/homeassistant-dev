@@ -36,6 +36,11 @@ Configured via the UI (config flow). You will need:
 ## Development
 
 ```bash
-uv sync          # install dependencies
-uv run pytest    # run tests
+uv sync               # install dependencies
+uv run ruff check .   # lint
+uv run pytest         # run tests with coverage (90% threshold enforced)
 ```
+
+CI runs the same lint and test suite on every push and PR to `main`
+(`.github/workflows/test.yml`). Dependabot keeps pip dependencies and
+GitHub Actions versions up to date weekly.
