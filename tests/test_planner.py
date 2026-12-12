@@ -12,8 +12,8 @@ from custom_components.evflow.planner import (
     window_spans,
 )
 
-START = datetime(2026, 1, 5, 6, 0, tzinfo=UTC)  # a Monday 06:00 UTC
-CAPACITY = 77.0
+from .conftest import TEST_CAPACITY as CAPACITY
+from .conftest import TEST_START as START
 
 
 def _avg_with_trips(trips: dict[int, float], n: int = 168) -> list[float]:

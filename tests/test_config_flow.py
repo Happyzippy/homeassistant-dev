@@ -9,18 +9,12 @@ from custom_components.evflow.const import (
     CONF_CHARGER_POWER_KW,
     CONF_FUTURE_PRICE_PREMIUM,
     CONF_MIN_SOC,
-    CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
     DOMAIN,
 )
 
-USER_INPUT = {
-    CONF_BATTERY_SENSOR: "sensor.enyaq_battery_level",
-    CONF_PRICE_SENSOR: "sensor.energi_data_service",
-}
 
-
-async def test_user_flow_creates_entry(hass: HomeAssistant) -> None:
+async def test_user_flow_creates_entry(hass: HomeAssistant, entry_data: dict) -> None:
     """Test the happy path: form shown, then entry created."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"}
@@ -29,19 +23,19 @@ async def test_user_flow_creates_entry(hass: HomeAssistant) -> None:
     assert result["step_id"] == "user"
 
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], USER_INPUT
+        result["flow_id"], entry_data
     )
     await hass.async_block_till_done()
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert result["title"] == "EV Flow"
-    assert result["data"] == USER_INPUT
+    assert result["data"] == entry_data
 
 
-async def test_duplicate_car_aborts(hass: HomeAssistant) -> None:
+async def test_duplicate_car_aborts(hass: HomeAssistant, entry_data: dict) -> None:
     """Test that configuring the same car twice aborts."""
     entry = MockConfigEntry(
-        domain=DOMAIN, data=USER_INPUT, unique_id=USER_INPUT[CONF_BATTERY_SENSOR]
+        domain=DOMAIN, data=entry_data, unique_id=entry_data[CONF_BATTERY_SENSOR]
     )
     entry.add_to_hass(hass)
 
@@ -49,17 +43,17 @@ async def test_duplicate_car_aborts(hass: HomeAssistant) -> None:
         DOMAIN, context={"source": "user"}
     )
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], USER_INPUT
+        result["flow_id"], entry_data
     )
 
     assert result["type"] == FlowResultType.ABORT
     assert result["reason"] == "already_configured"
 
 
-async def test_options_flow(hass: HomeAssistant) -> None:
+async def test_options_flow(hass: HomeAssistant, entry_data: dict) -> None:
     """Options flow stores charging targets and charger power."""
     entry = MockConfigEntry(
-        domain=DOMAIN, data=USER_INPUT, unique_id=USER_INPUT[CONF_BATTERY_SENSOR]
+        domain=DOMAIN, data=entry_data, unique_id=entry_data[CONF_BATTERY_SENSOR]
     )
     entry.add_to_hass(hass)
 
