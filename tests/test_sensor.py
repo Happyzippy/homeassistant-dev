@@ -1,7 +1,7 @@
 """Tests for the EV Flow usage forecast sensor."""
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -864,3 +864,192 @@ async def test_charge_plan_sensor_unparseable_soc(
     state = hass.states.get("sensor.charge_plan")
     assert state is not None
     assert isinstance(state.attributes["charge_plan"], list)
+
+
+async def test_restore_state_new_format(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """async_added_to_hass restores new-format dict buckets/day_totals/day_max."""
+    from homeassistant.core import State
+
+    from custom_components.evflow.sensor import EvFlowUsageForecastSensor
+
+    restored = State(
+        SENSOR,
+        "1.0",
+        attributes={
+            "buckets": {"0-8": {"s": 10.0, "w": 2.0, "t": "2026-01-05T08:00:00+00:00"}},
+            "day_totals": {
+                "0": {"s": 12.0, "w": 3.0, "t": "2026-01-05T00:00:00+00:00"}
+            },
+            "day_max": {"0": {"M": 15.0, "t": "2026-01-05T00:00:00+00:00"}},
+        },
+    )
+
+    async def fake_last_state(self):
+        return restored
+
+    with (
+        patch.object(
+            EvFlowUsageForecastSensor, "async_get_last_state", new=fake_last_state
+        ),
+        patch.object(
+            EvFlowUsageForecastSensor, "_backfill_from_history", new=AsyncMock()
+        ),
+    ):
+        await _setup(hass, entry_data)
+
+    entry_id = next(iter(hass.data[DOMAIN]))
+    sensor = hass.data[DOMAIN][entry_id]
+    assert sensor._buckets["0-8"]["s"] == 10.0
+    assert sensor._day_totals[0]["s"] == 12.0
+    assert sensor._day_totals[0]["w"] == 3.0
+    assert sensor._day_max[0]["M"] == 15.0
+
+
+async def test_restore_state_legacy_float_format(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """Legacy plain-float day_totals/day_max are wrapped into the new format."""
+    from homeassistant.core import State
+
+    from custom_components.evflow.sensor import EvFlowUsageForecastSensor
+
+    restored = State(
+        SENSOR,
+        "1.0",
+        attributes={"day_totals": {"0": 12.5}, "day_max": {"1": 20.0}},
+    )
+
+    async def fake_last_state(self):
+        return restored
+
+    with (
+        patch.object(
+            EvFlowUsageForecastSensor, "async_get_last_state", new=fake_last_state
+        ),
+        patch.object(
+            EvFlowUsageForecastSensor, "_backfill_from_history", new=AsyncMock()
+        ),
+    ):
+        await _setup(hass, entry_data)
+
+    entry_id = next(iter(hass.data[DOMAIN]))
+    sensor = hass.data[DOMAIN][entry_id]
+    assert sensor._day_totals[0]["s"] == 12.5
+    assert sensor._day_totals[0]["w"] == 1.0
+    assert sensor._day_max[1]["M"] == 20.0
+
+
+async def test_restore_state_empty_attributes(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """A restored state without the attributes restores to empty dicts."""
+    from homeassistant.core import State
+
+    from custom_components.evflow.sensor import EvFlowUsageForecastSensor
+
+    async def fake_last_state(self):
+        return State(SENSOR, "unknown")
+
+    with (
+        patch.object(
+            EvFlowUsageForecastSensor, "async_get_last_state", new=fake_last_state
+        ),
+        patch.object(
+            EvFlowUsageForecastSensor, "_backfill_from_history", new=AsyncMock()
+        ),
+    ):
+        await _setup(hass, entry_data)
+
+    entry_id = next(iter(hass.data[DOMAIN]))
+    sensor = hass.data[DOMAIN][entry_id]
+    assert sensor._buckets == {}
+    assert sensor._day_totals == {}
+    assert sensor._day_max == {}
+
+
+async def test_prev_soc_initialized_from_battery_state_at_setup(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """A valid battery sensor state at setup time seeds _prev_soc."""
+    hass.states.async_set("sensor.enyaq_battery_level", "65")
+    await hass.async_block_till_done()
+    await _setup(hass, entry_data)
+    entry_id = next(iter(hass.data[DOMAIN]))
+    assert hass.data[DOMAIN][entry_id]._prev_soc == 65.0
+
+
+async def test_hourly_prices_skips_malformed_hour() -> None:
+    """A price entry with an unparseable hour timestamp is silently skipped."""
+    from types import SimpleNamespace
+
+    from custom_components.evflow.sensor import _hourly_prices
+
+    start = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    raw = [
+        {"hour": "not-a-date", "price": 9.9},
+        {"hour": "2026-12-11T15:00:00+01:00", "price": 2.5},  # 14:00 UTC
+    ]
+    state = SimpleNamespace(state="1.1", attributes={"raw_today": raw})
+    prices = _hourly_prices(state, 2, start)
+    assert prices[0] == 2.5
+    assert prices[1] == 1.1
+
+
+async def test_charge_plan_none_when_forecast_empty(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """With an empty forecast_avg the charge plan sensor reports none."""
+    await _setup(hass, entry_data)
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+    forecast._attr_extra_state_attributes = {}
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.charge_plan")
+    assert state.state == "none"
+    assert state.attributes["charge_plan"] == []
+    assert state.attributes["windows"] == []
+    assert state.attributes["next_charge_start"] is None
+
+
+async def test_charge_plan_lp_falls_back_to_heuristic_on_runtime_error(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """When the LP planner raises RuntimeError the sensor falls back to the
+    heuristic planner instead of failing."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=entry_data,
+        options={"planner": "lp", "target_soc": 80.0, "min_soc": 20.0},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.energi_data_service", "1.5")
+    hass.states.async_set("sensor.enyaq_battery_level", "40")
+    await hass.async_block_till_done()
+
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+    now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    trip = now + timedelta(hours=30)
+    forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
+    forecast._refresh()
+
+    with patch(
+        "custom_components.evflow.sensor.plan_charge_lp",
+        side_effect=RuntimeError("LP infeasible"),
+    ):
+        plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.charge_plan")
+    assert state.attributes["planner"] == "heuristic"
+    assert state.state != "none"
+    assert any(v > 0 for v in state.attributes["charge_plan"])
