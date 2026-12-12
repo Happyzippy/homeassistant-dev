@@ -11,6 +11,8 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
 from .const import (
@@ -37,7 +39,6 @@ from .const import (
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
-        vol.Optional(CONF_NAME, default=DEFAULT_NAME): str,
         vol.Required(CONF_BATTERY_SENSOR): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="sensor")
         ),
@@ -48,6 +49,17 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
+def _device_name_for_entity(hass, entity_id: str) -> str | None:
+    """Name of the device owning the entity, for pre-filling the car name."""
+    entity_entry = er.async_get(hass).async_get(entity_id)
+    if entity_entry is None or entity_entry.device_id is None:
+        return None
+    device = dr.async_get(hass).async_get(entity_entry.device_id)
+    if device is None:
+        return None
+    return device.name_by_user or device.name
+
+
 class EvFlowConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for EV Flow."""
 
@@ -56,14 +68,30 @@ class EvFlowConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle the initial step."""
+        """Handle the initial step: pick the car and price sensors."""
         if user_input is not None:
             await self.async_set_unique_id(user_input[CONF_BATTERY_SENSOR])
             self._abort_if_unique_id_configured()
-            title = user_input.get(CONF_NAME) or DEFAULT_NAME
-            return self.async_create_entry(title=title, data=user_input)
+            self._data = user_input
+            return await self.async_step_name()
 
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA)
+
+    async def async_step_name(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Name the car, pre-filled from the battery sensor's device name."""
+        if user_input is not None:
+            name = user_input.get(CONF_NAME) or DEFAULT_NAME
+            data = {**self._data, CONF_NAME: name}
+            return self.async_create_entry(title=name, data=data)
+
+        battery_sensor = self._data[CONF_BATTERY_SENSOR]
+        device_name = _device_name_for_entity(self.hass, battery_sensor)
+        schema = vol.Schema(
+            {vol.Optional(CONF_NAME, default=device_name or DEFAULT_NAME): str}
+        )
+        return self.async_show_form(step_id="name", data_schema=schema)
 
     @staticmethod
     def async_get_options_flow(

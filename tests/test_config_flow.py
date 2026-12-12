@@ -22,7 +22,7 @@ from custom_components.evflow.const import (
 async def test_user_flow_creates_entry(
     hass: HomeAssistant, entry_data: dict
 ) -> None:
-    """Test the happy path: form shown, then entry created."""
+    """Test the happy path: sensors, then name form, then entry created."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"}
     )
@@ -32,6 +32,11 @@ async def test_user_flow_creates_entry(
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], entry_data
     )
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "name"
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     await hass.async_block_till_done()
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
@@ -46,15 +51,85 @@ async def test_user_flow_with_name_sets_title(
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"}
     )
-    assert result["type"] == FlowResultType.FORM
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], entry_data
+    )
+    await hass.async_block_till_done()
+    assert result["step_id"] == "name"
 
-    data = {**entry_data, CONF_NAME: "Zoe"}
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], data)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NAME: "Zoe"}
+    )
     await hass.async_block_till_done()
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert result["title"] == "Zoe"
     assert result["data"][CONF_NAME] == "Zoe"
+
+
+async def test_device_name_missing_device_returns_none(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """An entity whose device was removed yields no name."""
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.evflow.config_flow import _device_name_for_entity
+
+    dummy = MockConfigEntry(domain=DOMAIN, data=entry_data)
+    dummy.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=dummy.entry_id,
+        identifiers={(DOMAIN, "ghost")},
+        name="Ghost",
+    )
+    er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, "orphan", device_id=device.id,
+        suggested_object_id="orphan",
+    )
+    dr.async_get(hass).async_remove_device(device.id)
+    assert _device_name_for_entity(hass, "sensor.orphan") is None
+
+
+async def test_user_flow_name_defaults_to_battery_device_name(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """The name step is pre-filled from the battery sensor's device name."""
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    dummy = MockConfigEntry(domain=DOMAIN, data=entry_data)
+    dummy.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=dummy.entry_id,
+        identifiers={(DOMAIN, "car-1")},
+        name="Skoda Enyaq",
+    )
+    er.async_get(hass).async_get_or_create(
+        "sensor",
+        DOMAIN,
+        "battery-unique-1",
+        device_id=device.id,
+        suggested_object_id="enyaq_battery_level",
+    )
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": "user"}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], entry_data
+    )
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "name"
+
+    # Submitting without a name takes the device-name default
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["title"] == "Skoda Enyaq"
+    assert result["data"][CONF_NAME] == "Skoda Enyaq"
 
 
 async def test_duplicate_car_aborts(

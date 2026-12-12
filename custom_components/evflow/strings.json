@@ -5,9 +5,15 @@
         "title": "EV Flow setup",
         "description": "Select your car battery sensor and electricity price sensor.",
         "data": {
-          "name": "Car name",
           "battery_sensor": "Car battery sensor (%)",
           "price_sensor": "Electricity price sensor"
+        }
+      },
+      "name": {
+        "title": "Name your car",
+        "description": "Pre-filled from the battery sensor's device name. Used as the entry title so multiple cars are distinguishable.",
+        "data": {
+          "name": "Car name"
         }
       }
     },
