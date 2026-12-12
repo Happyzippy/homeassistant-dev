@@ -97,4 +97,4 @@ observed weekday average even if trips shift between hours.
 - `forecast_start`: ISO time of hour 0
 - `forecast_avg`, `forecast_max`: 168 hourly values
 - `day_totals`, `day_max`: 7 per-weekday values (avg / worst case)
-- `buckets`: raw learned state (used for persistence via `RestoreEntity`)
+- raw `buckets` are persisted via `Store` (.storage/), not in entity attributes
