@@ -11,6 +11,7 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
@@ -49,7 +50,7 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
-def _device_name_for_entity(hass, entity_id: str) -> str | None:
+def _device_name_for_entity(hass: HomeAssistant, entity_id: str) -> str | None:
     """Name of the device owning the entity, for pre-filling the car name."""
     entity_entry = er.async_get(hass).async_get(entity_id)
     if entity_entry is None or entity_entry.device_id is None:
