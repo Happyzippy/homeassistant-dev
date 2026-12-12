@@ -49,6 +49,7 @@ from .forecast import (
     record_sample,
 )
 from .forecast import bucket_key as _bucket_key
+from .forecast import daytype_key as _daytype_key  # noqa: F401  (re-export)
 from .planner import plan_charge, plan_charge_lp, window_spans
 from .schemas import ForecastAttributes, PlanAttributes, WindowsAttributes
 
