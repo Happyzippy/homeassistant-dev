@@ -9,6 +9,7 @@ from typing import cast
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import (
     async_track_state_change_event,
@@ -85,6 +86,10 @@ class EvFlowUsageForecastSensor(SensorEntity):
             CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH
         )
         self._attr_unique_id = f"{entry.entry_id}_usage_forecast"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+        )
         self._store: Store = Store(hass, 1, f"{DOMAIN}_{entry.entry_id}")
         # bucket key -> {"s": sum, "w": weight, "M": max, "t": iso}
         self._buckets: dict[str, Bucket] = {}
@@ -354,6 +359,10 @@ class EvFlowChargeWindowsSensor(SensorEntity):
         self._hass = hass
         self._forecast_sensor = forecast_sensor
         self._attr_unique_id = f"{entry.entry_id}_charge_windows"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+        )
 
     async def async_added_to_hass(self) -> None:
         """Recompute windows on forecast changes and every hour."""
@@ -439,6 +448,10 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._battery_sensor = entry.data[CONF_BATTERY_SENSOR]
         self._price_sensor = entry.data[CONF_PRICE_SENSOR]
         self._attr_unique_id = f"{entry.entry_id}_charge_plan"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+        )
         opts = entry.options
         self._target_soc = opts.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC)
         self._min_soc = opts.get(CONF_MIN_SOC, DEFAULT_MIN_SOC)
