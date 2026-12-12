@@ -202,7 +202,7 @@ def test_nightly_recharges_each_night_after_usage() -> None:
     )
     gap = (80.0 - 75.0) / 100 * CAPACITY  # first night fills 75 -> 80
     # second night tops the 5 kWh back up; no further usage after hour 30
-    assert sum(plan["charge_plan"]) == pytest.approx((gap + 5.0))
+    assert sum(plan["charge_plan"]) == pytest.approx(gap + 5.0)
     # charging happens in two separate nights, never outside 00:00-05:00 UTC
     nights = sorted(
         {
@@ -371,7 +371,7 @@ def test_soc_projection_replays_elapsed_actuals() -> None:
     )
     proj = plan["soc_projection"]
     # implied SOC at midnight = 50% + (7.7 + 7.7) kWh
-    assert proj[0] == pytest.approx((50.0 + 15.4 / cap * 100))
+    assert proj[0] == pytest.approx(50.0 + 15.4 / cap * 100)
     # declines to soc_now at the current hour
     assert proj[elapsed] == pytest.approx(50.0, abs=0.2)
     # flat-then-declining sanity: proj[0] > proj[elapsed]
@@ -495,7 +495,9 @@ def test_plan_charge_soc_boundaries(
 ) -> None:
     """Planner handles SOC at 0%, min, target, and 100% without crashing."""
     avg = [0.0] * 168
-    plan = plan_charge(START, avg, {}, [1.0] * 168, soc_now, target_soc, min_soc, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, {}, [1.0] * 168, soc_now, target_soc, min_soc, 11.0, CAPACITY
+    )
     assert all(c >= 0.0 for c in plan["charge_plan"])
     assert all(0.0 <= s <= 100.0 for s in plan["soc_projection"])
     assert all(c <= 11.0 + 1e-9 for c in plan["charge_plan"])
@@ -571,7 +573,9 @@ class TestWindowNeed:
         sim_soc: float, expected: float,
     ) -> None:
         from custom_components.evflow.planner import window_need
-        assert window_need(window_usage, day_req, min_kwh, sim_soc) == pytest.approx(expected)
+        assert window_need(
+            window_usage, day_req, min_kwh, sim_soc
+        ) == pytest.approx(expected)
 
     def test_window_need_never_negative(self) -> None:
         """window_need clamps at 0."""

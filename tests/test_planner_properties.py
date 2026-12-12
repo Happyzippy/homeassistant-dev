@@ -1,8 +1,7 @@
 """Property-based tests for pure planner functions using Hypothesis."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
-import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 

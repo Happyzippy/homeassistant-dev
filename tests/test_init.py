@@ -4,8 +4,6 @@ from unittest.mock import AsyncMock, patch
 
 from homeassistant.core import HomeAssistant
 
-from custom_components.evflow.const import DOMAIN
-
 
 async def test_setup_entry(hass: HomeAssistant, setup_integration) -> None:
     """Test that a config entry sets up and unloads cleanly."""
