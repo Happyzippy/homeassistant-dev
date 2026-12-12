@@ -702,3 +702,20 @@ def test_lp_planner_raises_on_infeasible() -> None:
             datetime(2026, 12, 15, tzinfo=UTC),
             avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0,
         )
+
+
+def test_lp_raises_ceiling_to_full_for_high_requirement_window() -> None:
+    """A window whose served day needs more than the target charge gets a
+    100% soft ceiling, so the LP fills past target_soc before that day."""
+    pytest.importorskip("scipy")
+    avg = [0.0] * 168
+    avg[30] = 70.0  # big trip: served day needs 75 kWh > 61.6 kWh target charge
+    avg[40] = 5.0  # departure ends the first window at hour 30
+    prices = [1.0] * 168
+    for i in range(24):
+        prices[i] = 0.0  # free hours before the trip
+    plan = plan_charge_lp(
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, {1: 30.0}
+    )
+    assert max(plan["soc_projection"]) > 90.0
+    assert max(plan["soc_projection"]) <= 100.0 + 1e-6
