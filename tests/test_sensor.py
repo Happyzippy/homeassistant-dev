@@ -130,12 +130,22 @@ async def test_charging_is_not_counted_as_usage(hass: HomeAssistant) -> None:
     assert all(MIN_HOURLY_KWH <= s <= MAX_HOURLY_KWH for s in sums)
     assert all(s >= 0 for s in sums)
 
+    sensor = hass.data[DOMAIN][next(iter(hass.data[DOMAIN]))]
+    assert all(v >= 0 for v in sensor._today_usage_hourly.values())
+    attrs = hass.states.get("sensor.usage_forecast").attributes
+    elapsed = attrs["elapsed_hours"]
+    assert all(v >= 0 for v in attrs["forecast_avg"][:elapsed])
+
 
 async def test_backfill_aggregates_soc_steps_per_hour(hass: HomeAssistant) -> None:
     """Multiple SOC steps within one hour form a single hourly sample."""
     from homeassistant.core import State
 
-    hour_start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    # Pin the sample to a Monday: the day-type fill only propagates a
+    # workday sample to workday buckets, so a weekend "now" would fail.
+    hour_start = dt_util.utcnow().replace(hour=7, minute=0, second=0, microsecond=0)
+    while hour_start.weekday() != 0:
+        hour_start -= timedelta(days=1)
     states = [
         State(
             "sensor.enyaq_battery_level",
@@ -668,7 +678,7 @@ async def test_elapsed_actuals_scale_down_remaining_day(hass: HomeAssistant) -> 
         sensor._record_day_total(wd, 30.0, now)
         sensor._record_day_max(wd, 30.0, now)
         # Already drove 24.4 kWh in the elapsed hours 0..14
-        sensor._today_hourly = {5: 9.96, 6: 2.49, 13: 4.98, 14: 6.97}
+        sensor._today_usage_hourly = {5: 9.96, 6: 2.49, 13: 4.98, 14: 6.97}
         sensor._refresh()
         attrs = sensor._attr_extra_state_attributes
         avg = attrs["forecast_avg"]
@@ -682,7 +692,7 @@ async def test_elapsed_actuals_scale_down_remaining_day(hass: HomeAssistant) -> 
         assert abs(sum(avg[0:24]) - 30.0) < 0.05
 
         # Already drove more than the average day -> no extra trip predicted
-        sensor._today_hourly = {h: 3.0 for h in range(15)}  # 45 kWh > 30
+        sensor._today_usage_hourly = {h: 3.0 for h in range(15)}  # 45 kWh > 30
         sensor._refresh()
         avg = sensor._attr_extra_state_attributes["forecast_avg"]
         assert all(v == 0.0 for v in avg[15:24])

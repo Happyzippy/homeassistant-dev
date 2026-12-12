@@ -85,8 +85,8 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._day_totals: dict[int, dict] = {}  # weekday -> {"s","w","t"}
         self._day_max: dict[int, dict] = {}  # weekday -> {"M","t"}
         self._pending_kwh = 0.0
-        self._day_kwh = 0.0
-        self._today_hourly: dict[int, float] = {}  # UTC hour -> actual kWh today
+        self._day_usage_kwh = 0.0
+        self._today_usage_hourly: dict[int, float] = {}  # UTC hour -> actual kWh today
         self._prev_soc: float | None = None
 
     async def async_added_to_hass(self) -> None:
@@ -115,7 +115,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             self._prev_soc = float(state.state)
 
         # Always re-seed from history on setup: restored buckets are only a
-        # fallback if the recorder is unavailable, and _today_hourly (the
+        # fallback if the recorder is unavailable, and _today_usage_hourly (the
         # elapsed hours' actuals) is only populated by the backfill.
         await self._backfill_from_history()
 
@@ -142,7 +142,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             state_changes_during_period,
         )
 
-        self._today_hourly.clear()
+        self._today_usage_hourly.clear()
 
         start = dt_util.utcnow() - HISTORY_BACKFILL
         try:
@@ -184,7 +184,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         today = dt_util.utcnow().date()
         for t, kwh in hourly.items():
             if t.date() == today:
-                self._today_hourly[t.hour] = kwh
+                self._today_usage_hourly[t.hour] = kwh
             specific.setdefault(_bucket_key(t), []).append(kwh)
             daytype.setdefault(_daytype_key(t), []).append(kwh)
             latest[_bucket_key(t)] = t
@@ -260,18 +260,21 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         if now.tzinfo is not None:
             now = now.astimezone(UTC)
         ended = now - timedelta(hours=1)
-        if self._pending_kwh != 0.0 or self._buckets:
-            self._record(_bucket_key(ended), self._pending_kwh, now)
+        # Charging (negative SOC delta) is not usage: clamp like _record and
+        # the backfill do, so today's actuals and the day total never go negative.
+        kwh = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, self._pending_kwh))
+        if kwh != 0.0 or self._buckets:
+            self._record(_bucket_key(ended), kwh, now)
         if ended.date() == now.date():
-            self._today_hourly[ended.hour] = self._pending_kwh
+            self._today_usage_hourly[ended.hour] = kwh
         else:
-            self._today_hourly.clear()
-        self._day_kwh += self._pending_kwh
+            self._today_usage_hourly.clear()
+        self._day_usage_kwh += kwh
         self._pending_kwh = 0.0
         if ended.date() != now.date():  # midnight UTC crossed: close the day
-            self._record_day_total(ended.weekday(), self._day_kwh, now)
-            self._record_day_max(ended.weekday(), self._day_kwh, now)
-            self._day_kwh = 0.0
+            self._record_day_total(ended.weekday(), self._day_usage_kwh, now)
+            self._record_day_max(ended.weekday(), self._day_usage_kwh, now)
+            self._day_usage_kwh = 0.0
         self._refresh()
         self.async_write_ha_state()
 
@@ -327,8 +330,8 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         mx: list[float] = []
         for i in range(FORECAST_HOURS):
             if i < elapsed:
-                avg.append(round(self._today_hourly.get(i, 0.0), 2))
-                mx.append(round(self._today_hourly.get(i, 0.0), 2))
+                avg.append(round(self._today_usage_hourly.get(i, 0.0), 2))
+                mx.append(round(self._today_usage_hourly.get(i, 0.0), 2))
                 continue
             t = start + timedelta(hours=i)
             b = self._buckets.get(_bucket_key(t))
