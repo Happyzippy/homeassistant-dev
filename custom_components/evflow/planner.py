@@ -368,19 +368,21 @@ def plan_charge_lp(
     (ceiling). Minimizes sum(price[i] * charge[i]) minus a terminal credit
     that values the energy left in the battery at the given percentile of the
     horizon's effective prices (default 5th, matching the plot script). SOC is
-    hard-bounded to [0, 100] per hour (the min_soc floor binds from the first
-    free hour, with a retry without it if infeasible), and BOTH ends are
-    soft on every hour: soc above target_soc costs ``soft_ceil`` per point
+    hard-bounded to [0, 100] per hour, and BOTH ends are soft on every hour: soc above target_soc costs ``soft_ceil`` per point
     (above 100% only in windows serving a day whose requirement exceeds the
-    target charge, so the LP fills to full before a long day), soc below 10%
-    (or min_soc if lower) costs the dominant ``soft_floor`` — so the LP
-    fills toward 100% before letting any hour dip below the floor, and only
-    drifts past 80% when it pays. Hours with any forecast
-    usage are not chargeable. ``elapsed`` leading hours are history already
-    reflected in ``soc_now``: never chargeable and their usage is not
-    subtracted again. ``win_spans`` (as from window_spans, computed by the
-    charge-windows sensor) restricts charging to those hours. scipy is
-    imported lazily so the deployed integration does not depend on it.
+    target charge, so the LP fills to full before a long day), soc below
+    min_soc costs the dominant ``soft_floor`` per point — so the LP fills
+    toward 100% before letting any hour dip below the floor, and only
+    drifts past 80% when it pays. ``elapsed`` leading hours are history
+    already reflected in ``soc_now``: never chargeable (hard bound) and their
+    usage is not subtracted again. Every other hour allows charge[i] up to
+    charger_kw, but charging outside ``win_spans`` (as from window_spans,
+    computed by the charge-windows sensor) costs the dominant
+    ``window_penalty`` per kWh — the most expensive fallback, after
+    pre-charging inside windows and after letting SOC drop to the floor —
+    so the LP only charges there when it must.
+    scipy is imported lazily so the deployed integration does not depend on
+    it.
 
     Same output shape as plan_charge.
     """
@@ -405,9 +407,20 @@ def plan_charge_lp(
     soft_ceil = 3.0 * (max_price + 1.0)
     soft_floor = 10.0 * (max_price + 1.0)
 
+    # Charging outside the charge windows is allowed but the MOST expensive
+    # fallback — pricier than pre-charging inside windows and than letting
+    # SOC drop to the soft floor (0): a soft window constraint instead of a
+    # hard bound, so the LP stays feasible and only charges there last.
+    in_window = [False] * n
+    if win_spans:
+        for w0, w1 in win_spans:
+            for i in range(w0, min(w1, n)):
+                in_window[i] = True
+    window_penalty = 1000.0 * (max_price + 1.0)
+
     c = [0.0] * nv
     for i in range(n):
-        c[i] = prices[i]
+        c[i] = prices[i] + (window_penalty if win_spans and not in_window[i] else 0.0)
     c[2 * n] = -ref_price * capacity_kwh / 100.0  # terminal SOC credit
     for i in range(n):
         c[i_u + i] = soft_floor * capacity_kwh / 100.0
@@ -424,16 +437,12 @@ def plan_charge_lp(
         a_eq.append(row)
         b_eq.append(-cap_pct * usage[i])
 
-    # The min-SOC floor only binds once charging is possible; before the
-    # first free hour the battery can be driven below it (nothing to do).
-    first_free = next((i for i in range(n) if usage[i] <= 0 and i >= elapsed), n)
-
     # soft bounds on EVERY hour: ceiling soc[i] - c[i] <= ceil_level[i],
     # floor -soc[i] - u[i] <= -floor_level. The ceiling is target_soc
     # everywhere except in a window serving a high-requirement day (day
     # need above the target charge), which gets a 100% ceiling so the LP
     # fills to full before a long day instead of stopping at target.
-    soft_floor_level = min(min_soc, 10.0)
+    soft_floor_level = max(min_soc, 0.0)
     target_kwh = target_soc / 100.0 * capacity_kwh
     spans = win_spans
     ceil_level = [target_soc] * n
@@ -457,23 +466,17 @@ def plan_charge_lp(
         a_ub.append(row)
         b_ub.append(-soft_floor_level)
 
-    def build_bounds(floor: float) -> list[tuple[float, float]]:
-        # elapsed hours are history: never chargeable; when win_spans is
-        # given, charging is only allowed inside those windows
-        in_window = [False] * n
-        if win_spans:
-            for w0, w1 in win_spans:
-                for i in range(w0, min(w1, n)):
-                    in_window[i] = True
+    def build_bounds() -> list[tuple[float, float]]:
+        # elapsed hours are history: never chargeable; every other hour may
+        # charge up to the charger cap (outside-window charging is priced in
+        # the objective, not bounded away)
         b = [
-            (0.0, 0.0)
-            if usage[i] > 0 or i < elapsed or (win_spans and not in_window[i])
-            else (0.0, charger_kw)
+            (0.0, 0.0) if i < elapsed else (0.0, charger_kw)
             for i in range(n)
         ]
         b.append((soc_now, soc_now))  # pin soc[0] to the current SOC
         for i in range(n):
-            b.append((floor if i >= first_free else 0.0, 100.0))
+            b.append((0.0, 100.0))  # soc[i]: hard [0, 100]; the min-SOC floor is soft only
         for i in range(n):
             b.append((0.0, soft_floor_level))  # u[i]: per-hour floor slack
         for i in range(n):
@@ -486,21 +489,9 @@ def plan_charge_lp(
         b_eq=b_eq,
         A_ub=a_ub,
         b_ub=b_ub,
-        bounds=build_bounds(min_soc),
+        bounds=build_bounds(),
         method="highs",
     )
-    if not res.success:
-        # A big trip before the first chargeable hour can make the floor
-        # unreachable; retry without it rather than failing.
-        res = linprog(
-            c,
-            A_eq=a_eq,
-            b_eq=b_eq,
-            A_ub=a_ub,
-            b_ub=b_ub,
-            bounds=build_bounds(0.0),
-            method="highs",
-        )
     if not res.success:
         raise RuntimeError(f"LP infeasible: {res.message}")
 

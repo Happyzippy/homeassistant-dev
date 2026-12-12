@@ -33,7 +33,7 @@ TARGET_SOC, MIN_SOC, CHARGER_KW, CAPACITY = 80.0, 20.0, 11.0, 77.0
 # What-if: extra synthetic trips, each ("wednesday", hour UTC, kWh); [] disables
 EXTRA_TRIPS: list[tuple[str, int, float]] = [
     ("saturday", 12, 15.0),
-    ("sunday", 12, 10.0),
+    ("sunday", 12, 70.0),
 ]
 
 

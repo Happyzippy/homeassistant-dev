@@ -325,7 +325,9 @@ def test_lp_planner_soft_cap_never_exceeds_100() -> None:
 def test_lp_fills_to_full_before_high_requirement_day() -> None:
     """A window serving a day whose requirement exceeds the target charge
     gets a 100% soft ceiling: with free energy before the trip, the LP fills
-    to (nearly) full instead of stopping at 80%."""
+    past the 80% target instead of stopping there. Usage hours are
+    chargeable, so it may also charge during the trip hour itself, which
+    can lower the peak below 100%."""
     pytest.importorskip("scipy")
     from custom_components.evflow.planner import plan_charge_lp
 
@@ -338,8 +340,9 @@ def test_lp_fills_to_full_before_high_requirement_day() -> None:
         START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, {1: 30.0},
         win_spans=window_spans(START, avg),
     )
-    assert max(plan["soc_projection"]) > 90.0
+    assert max(plan["soc_projection"]) > 80.0
     assert max(plan["soc_projection"]) <= 100.0 + 1e-6
+    assert min(plan["soc_projection"]) >= 0.0 - 1e-6
 
 
 def test_plan_overcharge_capped_at_target_unless_day_max_exceeds() -> None:
@@ -473,9 +476,10 @@ def test_planned_trip_beyond_target_allows_full_battery() -> None:
 
 
 def test_lp_soft_floor_penalizes_ending_below_min() -> None:
-    """Ending below min_soc is allowed but expensive: with a huge early trip
-    and no chargeable hours left, the LP ends below min rather than going
-    infeasible, and the SOC never exceeds 100."""
+    """The min_soc floor is soft but dominant: with chargeable hours available
+    the LP holds SOC at/above min_soc instead of ending below it (the hard
+    [0, 100] bound still allows dipping only when forced), and SOC never
+    exceeds 100."""
     pytest.importorskip("scipy")
     from custom_components.evflow.planner import plan_charge_lp
 
@@ -494,14 +498,14 @@ def test_lp_soft_floor_penalizes_ending_below_min() -> None:
         80.0,
         win_spans=window_spans(datetime(2026, 12, 15, tzinfo=UTC), avg),
     )
-    assert min(plan["soc_projection"]) >= 0.0 - 1e-6
+    assert min(plan["soc_projection"]) >= 20.0 - 1e-6
     assert max(plan["soc_projection"]) <= 100.0 + 1e-6
-    # ending below the floor happened (30% - 40kWh is below 20%)
+    # the 40 kWh trip from 30% is covered: the LP pre-charges to hold the floor
     end = (
         plan["soc_projection"][-1]
         + (plan["charge_plan"][-1] - avg[-1]) / CAPACITY * 100
     )
-    assert end < 20.0 or min(plan["soc_projection"]) < 20.0
+    assert end >= 20.0 - 1e-6
 
 
 # ---------------------------------------------------------------------------
