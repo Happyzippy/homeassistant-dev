@@ -704,14 +704,14 @@ class TestDaytypeKey:
     """Tests for _daytype_key timezone normalization."""
 
     def test_weekday_vs_weekend(self) -> None:
-        from custom_components.evflow.sensor import _daytype_key
+        from custom_components.evflow.forecast import daytype_key as _daytype_key
         monday = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)  # Monday
         saturday = datetime(2026, 1, 10, 8, 0, tzinfo=UTC)  # Saturday
         assert _daytype_key(monday) == "w-8"
         assert _daytype_key(saturday) == "e-8"
 
     def test_timezone_normalization(self) -> None:
-        from custom_components.evflow.sensor import _daytype_key
+        from custom_components.evflow.forecast import daytype_key as _daytype_key
         utc = datetime(2026, 1, 5, 8, 30, tzinfo=UTC)
         from homeassistant.util import dt as dt_util
         local = utc.astimezone(dt_util.get_time_zone("Europe/Copenhagen"))
@@ -722,12 +722,12 @@ class TestBucketKeyEdges:
     """Edge cases for _bucket_key."""
 
     def test_midnight_utc(self) -> None:
-        from custom_components.evflow.sensor import _bucket_key
+        from custom_components.evflow.forecast import bucket_key as _bucket_key
         t = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
         assert _bucket_key(t) == "0-0"
 
     def test_year_boundary(self) -> None:
-        from custom_components.evflow.sensor import _bucket_key
+        from custom_components.evflow.forecast import bucket_key as _bucket_key
         t = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)  # Thursday
         assert _bucket_key(t) == "3-23"
 

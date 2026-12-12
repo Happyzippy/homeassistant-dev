@@ -33,35 +33,26 @@ from .const import (
     DEFAULT_TARGET_SOC,
     DEPARTURE_LEAD,
     DOMAIN,
-    FORECAST_HOURS,
     FORECAST_SURCHARGE,
     FORECAST_VAT,
     HISTORY_BACKFILL,
-    LAMBDA_PER_WEEK,
     MAX_HOURLY_KWH,
     MIN_HOURLY_KWH,
-    MIN_SAMPLES,
     PLANNER_HEURISTIC,
     PLANNER_LP,
 )
+from .forecast import (
+    backfill_from_states,
+    compute_forecast,
+    record_day_max,
+    record_day_total,
+    record_sample,
+)
+from .forecast import bucket_key as _bucket_key
 from .planner import plan_charge, plan_charge_lp, window_spans
 from .schemas import ForecastAttributes, PlanAttributes, WindowsAttributes
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _bucket_key(t: datetime) -> str:
-    """Specific bucket for the hour containing t: '<weekday>-<hour>' in UTC."""
-    if t.tzinfo is not None:
-        t = t.astimezone(UTC)
-    return f"{t.weekday()}-{t.hour}"
-
-
-def _daytype_key(t: datetime) -> str:
-    """Day-type bucket for the hour containing t: 'w-<hour>' or 'e-<hour>'."""
-    if t.tzinfo is not None:
-        t = t.astimezone(UTC)
-    return f"{'e' if t.weekday() >= 5 else 'w'}-{t.hour}"
 
 
 class EvFlowUsageForecastSensor(SensorEntity):
@@ -164,8 +155,6 @@ class EvFlowUsageForecastSensor(SensorEntity):
             state_changes_during_period,
         )
 
-        self._today_usage_hourly.clear()
-
         start = dt_util.utcnow() - HISTORY_BACKFILL
         try:
             result = await self._hass.async_add_executor_job(
@@ -180,90 +169,19 @@ class EvFlowUsageForecastSensor(SensorEntity):
             return
         states = sorted(
             (
-                s
+                (s.last_updated, float(s.state))
                 for s in result.get(self._battery_sensor, [])
                 if s.state not in ("unknown", "unavailable")
             ),
-            key=lambda s: s.last_updated,
+            key=lambda x: x[0],
         )
-        # Aggregate SOC deltas per hour first: one sample per hour, so
-        # avg/max reflect true hourly usage, not individual SOC steps.
-        hourly: dict[datetime, float] = {}
-        prev: float | None = None
-        for s in states:
-            soc = float(s.state)
-            if prev is not None:
-                t = s.last_updated.replace(minute=0, second=0, microsecond=0)
-                kwh = (prev - soc) / 100 * BATTERY_CAPACITY_KWH
-                kwh = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, kwh))
-                hourly[t] = hourly.get(t, 0.0) + kwh
-            prev = soc
-        # Collect the two bucket sets, then blend each (weekday, hour) sample
-        # with the day-type hourly profile using a constant weight.
-        specific: dict[str, list[float]] = {}
-        daytype: dict[str, list[float]] = {}
-        latest: dict[str, datetime] = {}
-        today = dt_util.utcnow().date()
-        for t, kwh in hourly.items():
-            if t.date() == today:
-                self._today_usage_hourly[t.hour] = kwh
-            specific.setdefault(_bucket_key(t), []).append(kwh)
-            daytype.setdefault(_daytype_key(t), []).append(kwh)
-            latest[_bucket_key(t)] = t
-        # Per-weekday daily totals: independent of when in the day the
-        # driving happened, so the day average stays stable.
-        per_day: dict[tuple[int, int], float] = {}
-        for t, kwh in hourly.items():
-            per_day[(t.weekday(), t.date())] = (
-                per_day.get((t.weekday(), t.date()), 0.0) + kwh
-            )
-        daily: dict[int, list[float]] = {}
-        for (wd, _d), total in per_day.items():
-            daily.setdefault(wd, []).append(total)
-        for wd, totals in daily.items():
-            if totals:
-                now = dt_util.utcnow()
-                avg = sum(totals) / len(totals)
-                self._day_totals[wd] = {
-                    "s": avg * len(totals),
-                    "w": float(len(totals)),
-                    "t": now.isoformat(),
-                }
-                self._day_max[wd] = {"M": max(totals), "t": now.isoformat()}
-        # Specific weekday buckets keep their own avg/max once they have
-        # enough samples; below MIN_SAMPLES the day-type profile fills in.
-        for k1, vals in specific.items():
-            if len(vals) < MIN_SAMPLES:
-                continue
-            avg = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, sum(vals) / len(vals)))
-            m = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, max(vals)))
-            self._buckets[k1] = {
-                "s": avg * len(vals),
-                "w": float(len(vals)),
-                "M": m,
-                "t": latest[k1].isoformat(),
-            }
-        for wd in range(7):
-            for h in range(24):
-                k1 = f"{wd}-{h}"
-                if k1 in self._buckets:
-                    continue
-                k2 = f"{'e' if wd >= 5 else 'w'}-{h}"
-                dt_vals = daytype.get(k2, [])
-                if not dt_vals:
-                    continue
-                dt_avg = max(
-                    MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, sum(dt_vals) / len(dt_vals))
-                )
-                m = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, max(dt_vals)))
-                self._buckets[k1] = {
-                    "s": dt_avg * 0.5,
-                    "w": 0.5,  # day-type-only evidence, lighter weight
-                    "M": m,
-                    "t": dt_util.utcnow().isoformat(),
-                }
-        if states:
-            self._prev_soc = float(states[-1].state)
+        bf = backfill_from_states(states, dt_util.utcnow())
+        self._buckets = bf.buckets
+        self._day_totals = bf.day_totals
+        self._day_max = bf.day_max
+        self._today_usage_hourly = bf.today_usage_hourly
+        if bf.prev_soc is not None:
+            self._prev_soc = bf.prev_soc
 
     @callback
     def _on_soc_change(self, event: Event) -> None:
@@ -303,111 +221,33 @@ class EvFlowUsageForecastSensor(SensorEntity):
 
     def _record_day_total(self, wd: int, total_kwh: float, now: datetime) -> None:
         """Update the weekday's daily-total average with 4-week decay."""
-        x = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH * 24, total_kwh))
-        b = self._day_totals.get(wd)
-        if b is None:
-            self._day_totals[wd] = {"s": x, "w": 1.0, "t": now.isoformat()}
-            return
-        age_weeks = (now - datetime.fromisoformat(b["t"])).total_seconds() / (7 * 86400)
-        decay = LAMBDA_PER_WEEK**age_weeks
-        b["s"] = b["s"] * decay + x
-        b["w"] = b["w"] * decay + 1.0
-        b["t"] = now.isoformat()
+        record_day_total(self._day_totals, wd, total_kwh, now)
 
     def _record_day_max(self, wd: int, total_kwh: float, now: datetime) -> None:
         """Update the weekday's worst-case daily total with 4-week decay."""
-        x = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH * 24, total_kwh))
-        b = self._day_max.get(wd)
-        if b is None:
-            self._day_max[wd] = {"M": x, "t": now.isoformat()}
-            return
-        age_weeks = (now - datetime.fromisoformat(b["t"])).total_seconds() / (7 * 86400)
-        decay = LAMBDA_PER_WEEK**age_weeks
-        b["M"] = max(b["M"] * decay, x)
-        b["t"] = now.isoformat()
+        record_day_max(self._day_max, wd, total_kwh, now)
 
     def _record(self, key: str, x: float, now: datetime) -> None:
         """Update one bucket with a new sample, decaying old state by age."""
-        x = max(MIN_HOURLY_KWH, min(MAX_HOURLY_KWH, x))
-        b = self._buckets.get(key)
-        if b is None:
-            self._buckets[key] = {"s": x, "w": 1.0, "M": x, "t": now.isoformat()}
-            return
-        age_weeks = (now - datetime.fromisoformat(b["t"])).total_seconds() / (7 * 86400)
-        decay = LAMBDA_PER_WEEK**age_weeks
-        b["s"] = b["s"] * decay + x
-        b["w"] = b["w"] * decay + 1.0
-        b["M"] = max(b["M"] * decay, x)
-        b["t"] = now.isoformat()
+        record_sample(self._buckets, key, x, now)
 
     def _refresh(self) -> None:
-        """Compute state and forecast attributes from current buckets.
-
-        The horizon starts at today's UTC midnight: elapsed hours are filled
-        with today's actual recorded usage, later hours use the buckets.
-        """
-        now = dt_util.utcnow()
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        elapsed = now.hour  # hours of today already past
-        avg: list[float] = []
-        mx: list[float] = []
-        for i in range(FORECAST_HOURS):
-            if i < elapsed:
-                avg.append(round(self._today_usage_hourly.get(i, 0.0), 2))
-                mx.append(round(self._today_usage_hourly.get(i, 0.0), 2))
-                continue
-            t = start + timedelta(hours=i)
-            b = self._buckets.get(_bucket_key(t))
-            if b and b["w"] > 0:
-                avg.append(round(b["s"] / b["w"], 2))
-                mx.append(round(b["M"], 2))
-            else:
-                avg.append(0.0)
-                mx.append(0.0)
-        # Anchor each forecast day's total to the weekday's observed daily
-        # average, so the hourly shape can shift without changing the day sum.
-        # Segments are aligned to UTC midnight — slicing at 24h from a
-        # non-midnight start would straddle two weekdays and smear one day's
-        # peaks into the next day's hours.
-        h0 = 24  # start is UTC midnight: every segment is a full day
-        segments = [(0, min(h0, len(avg)))]
-        for d in range(1, 8):
-            a = h0 + (d - 1) * 24
-            if a >= len(avg):
-                break
-            segments.append((a, min(a + 24, len(avg))))
-        for a, b in segments:
-            wd = (start + timedelta(hours=a)).weekday()
-            dt = self._day_totals.get(wd)
-            if not dt or dt["w"] <= 0:
-                continue
-            target = dt["s"] / dt["w"]
-            # Elapsed hours are actuals: they count towards the day total as
-            # they are, and only the remaining hours are scaled — so a day
-            # whose driving already happened predicts no extra trip (the
-            # remainder is scaled by max(0, target - already driven)).
-            done = sum(avg[i] for i in range(a, b) if i < elapsed)
-            future = [i for i in range(a, b) if i >= elapsed]
-            future_sum = sum(avg[i] for i in future)
-            if future_sum > 0:
-                scale = max(0.0, target - done) / future_sum
-                for i in future:
-                    avg[i] = round(avg[i] * scale, 2)
-        current = self._buckets.get(_bucket_key(start))
-        self._attr_native_value = (
-            round(current["s"] / current["w"], 2)
-            if current and current["w"] > 0
-            else 0.0
+        """Compute state and forecast attributes from current buckets."""
+        result = compute_forecast(
+            self._buckets,
+            self._day_totals,
+            self._day_max,
+            self._today_usage_hourly,
+            dt_util.utcnow(),
         )
+        self._attr_native_value = result.native_value
         forecast_attrs: ForecastAttributes = {
-            "forecast_start": start.isoformat(),
-            "elapsed_hours": elapsed,
-            "forecast_avg": avg,
-            "forecast_max": mx,
-            "day_totals": {
-                str(k): round(v["s"] / v["w"], 2) for k, v in self._day_totals.items()
-            },
-            "day_max": {str(k): round(v["M"], 2) for k, v in self._day_max.items()},
+            "forecast_start": result.forecast_start,
+            "elapsed_hours": result.elapsed_hours,
+            "forecast_avg": result.forecast_avg,
+            "forecast_max": result.forecast_max,
+            "day_totals": result.day_totals,
+            "day_max": result.day_max,
         }
         self._attr_extra_state_attributes = forecast_attrs
 
