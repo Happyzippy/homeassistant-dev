@@ -456,3 +456,223 @@ def test_lp_soft_floor_penalizes_ending_below_min() -> None:
         + (plan["charge_plan"][-1] - avg[-1]) / CAPACITY * 100
     )
     assert end < 20.0 or min(plan["soc_projection"]) < 20.0
+
+
+# ---------------------------------------------------------------------------
+# Parametrized edge-case tests (Issue #4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "values,expected",
+    [
+        ([0.0] * 24, []),
+        ([1.0] * 24, list(range(24))),
+        ([0.99] * 24, []),
+        ([1.0, 0.0, 1.0], [0, 2]),
+    ],
+    ids=["all-zero", "all-above", "all-below", "alternating"],
+)
+def test_trip_hours_parametrized(values: list[float], expected: list[int]) -> None:
+    """trip_hours returns exactly the indices meeting the threshold."""
+    assert trip_hours(values) == expected
+
+
+@pytest.mark.parametrize(
+    "soc_now,target_soc,min_soc,label",
+    [
+        (0.0, 80.0, 20.0, "soc-zero"),
+        (20.0, 80.0, 20.0, "soc-at-min"),
+        (80.0, 80.0, 20.0, "soc-at-target"),
+        (100.0, 80.0, 20.0, "soc-full"),
+    ],
+    ids=["soc-zero", "soc-at-min", "soc-at-target", "soc-full"],
+)
+def test_plan_charge_soc_boundaries(
+    soc_now: float, target_soc: float, min_soc: float, label: str
+) -> None:
+    """Planner handles SOC at 0%, min, target, and 100% without crashing."""
+    avg = [0.0] * 168
+    plan = plan_charge(START, avg, {}, [1.0] * 168, soc_now, target_soc, min_soc, 11.0, CAPACITY)
+    assert all(c >= 0.0 for c in plan["charge_plan"])
+    assert all(0.0 <= s <= 100.0 for s in plan["soc_projection"])
+    assert all(c <= 11.0 + 1e-9 for c in plan["charge_plan"])
+
+
+@pytest.mark.parametrize(
+    "elapsed",
+    [0, 6, 84, 168],
+    ids=["elapsed-0", "elapsed-6", "elapsed-84", "elapsed-full"],
+)
+def test_plan_charge_elapsed_boundaries(elapsed: int) -> None:
+    """Elapsed at 0, mid, near-end, and full horizon all produce valid plans."""
+    avg = [0.0] * 168
+    prices = [1.0] * 168
+    plan = plan_charge(
+        START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        elapsed=elapsed,
+    )
+    assert len(plan["charge_plan"]) == 168
+    assert all(0.0 <= s <= 100.0 for s in plan["soc_projection"])
+    if elapsed >= 168:
+        assert all(c == 0.0 for c in plan["charge_plan"])
+
+
+def test_plan_charge_zero_charger_power() -> None:
+    """A zero-power charger schedules nothing but does not crash."""
+    avg = [0.0] * 168
+    plan = plan_charge(START, avg, {}, [1.0] * 168, 10.0, 80.0, 20.0, 0.0, CAPACITY)
+    assert all(c == 0.0 for c in plan["charge_plan"])
+    assert plan["next_charge_start"] is None
+
+
+@pytest.mark.parametrize(
+    "trips,label",
+    [
+        ({}, "no-trips"),
+        ({0: 5.0}, "trip-at-start"),
+        ({167: 5.0}, "trip-at-end"),
+        ({6: 5.0, 30: 5.0}, "two-trips"),
+    ],
+    ids=["no-trips", "trip-at-start", "trip-at-end", "two-trips"],
+)
+def test_window_spans_parametrized(trips: dict[int, float], label: str) -> None:
+    """window_spans produces non-overlapping sorted spans within [0, n]."""
+    avg = _avg_with_trips(trips)
+    spans = window_spans(START, avg)
+    for w0, w1 in spans:
+        assert 0 <= w0 < w1 <= 168
+    for i in range(1, len(spans)):
+        assert spans[i][0] >= spans[i - 1][1]
+
+
+# ---------------------------------------------------------------------------
+# Direct unit tests for helper functions (Issue #6)
+# ---------------------------------------------------------------------------
+
+
+class TestWindowNeed:
+    """Direct tests for window_need."""
+
+    @pytest.mark.parametrize(
+        "window_usage,day_req,min_kwh,sim_soc,expected",
+        [
+            (0.0, 0.0, 0.0, 0.0, 0.0),
+            (10.0, 5.0, 3.0, 20.0, 0.0),
+            (10.0, 5.0, 3.0, 10.0, 8.0),
+            (0.0, 0.0, 15.4, 7.7, 7.7),
+        ],
+        ids=["all-zero", "covered", "deficit", "floor-only"],
+    )
+    def test_window_need_values(
+        self, window_usage: float, day_req: float, min_kwh: float,
+        sim_soc: float, expected: float,
+    ) -> None:
+        from custom_components.evflow.planner import window_need
+        assert window_need(window_usage, day_req, min_kwh, sim_soc) == pytest.approx(expected)
+
+    def test_window_need_never_negative(self) -> None:
+        """window_need clamps at 0."""
+        from custom_components.evflow.planner import window_need
+        assert window_need(0.0, 0.0, 0.0, 100.0) == 0.0
+
+
+class TestChargeBlocks:
+    """Direct tests for _charge_blocks."""
+
+    def test_empty(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        assert _charge_blocks(START, []) == []
+
+    def test_all_zeros(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        assert _charge_blocks(START, [0.0] * 10) == []
+
+    def test_single_hour_block(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        charge = [0.0] * 10
+        charge[3] = 5.0
+        blocks = _charge_blocks(START, charge)
+        assert len(blocks) == 1
+        assert blocks[0]["kwh"] == 5.0
+
+    def test_full_span(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        charge = [1.0] * 5
+        blocks = _charge_blocks(START, charge)
+        assert len(blocks) == 1
+        assert blocks[0]["kwh"] == 5.0
+
+    def test_multiple_blocks(self) -> None:
+        from custom_components.evflow.planner import _charge_blocks
+        charge = [0.0, 3.0, 4.0, 0.0, 2.0, 0.0]
+        blocks = _charge_blocks(START, charge)
+        assert len(blocks) == 2
+        assert blocks[0]["kwh"] == 7.0
+        assert blocks[1]["kwh"] == 2.0
+
+
+class TestFillCheapest:
+    """Direct tests for _fill_cheapest."""
+
+    def test_zero_energy(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 5
+        result = _fill_cheapest(charge, [1.0] * 5, [0, 1, 2, 3, 4], 0.0, 11.0)
+        assert result == 0.0
+        assert charge == [0.0] * 5
+
+    def test_energy_exceeds_capacity(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 3
+        prices = [1.0, 1.0, 1.0]
+        result = _fill_cheapest(charge, prices, [0, 1, 2], 100.0, 11.0)
+        assert result == pytest.approx(33.0)
+        assert all(c == 11.0 for c in charge)
+
+    def test_empty_hours(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 3
+        result = _fill_cheapest(charge, [1.0] * 3, [], 10.0, 11.0)
+        assert result == 0.0
+
+    def test_cheapest_first(self) -> None:
+        from custom_components.evflow.planner import _fill_cheapest
+        charge = [0.0] * 3
+        prices = [3.0, 1.0, 2.0]
+        _fill_cheapest(charge, prices, [0, 1, 2], 5.0, 11.0)
+        assert charge[1] == 5.0
+        assert charge[0] == 0.0
+        assert charge[2] == 0.0
+
+
+class TestDaytypeKey:
+    """Tests for _daytype_key timezone normalization."""
+
+    def test_weekday_vs_weekend(self) -> None:
+        from custom_components.evflow.sensor import _daytype_key
+        monday = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)  # Monday
+        saturday = datetime(2026, 1, 10, 8, 0, tzinfo=UTC)  # Saturday
+        assert _daytype_key(monday) == "w-8"
+        assert _daytype_key(saturday) == "e-8"
+
+    def test_timezone_normalization(self) -> None:
+        from custom_components.evflow.sensor import _daytype_key
+        utc = datetime(2026, 1, 5, 8, 30, tzinfo=UTC)
+        from homeassistant.util import dt as dt_util
+        local = utc.astimezone(dt_util.get_time_zone("Europe/Copenhagen"))
+        assert _daytype_key(utc) == _daytype_key(local) == "w-8"
+
+
+class TestBucketKeyEdges:
+    """Edge cases for _bucket_key."""
+
+    def test_midnight_utc(self) -> None:
+        from custom_components.evflow.sensor import _bucket_key
+        t = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
+        assert _bucket_key(t) == "0-0"
+
+    def test_year_boundary(self) -> None:
+        from custom_components.evflow.sensor import _bucket_key
+        t = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)  # Thursday
+        assert _bucket_key(t) == "3-23"
