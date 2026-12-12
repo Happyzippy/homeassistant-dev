@@ -87,7 +87,7 @@ def test_plan_respects_min_soc_floor_first() -> None:
     plan = plan_charge(START, avg, {}, prices, 10.0, 10.0, 20.0, 11.0, CAPACITY)
     # (20-10)% of 77 = 7.7 kWh deficit, cheapest free hour is hour 3
     assert plan["charge_plan"][3] == 7.7
-    assert abs(sum(plan["charge_plan"]) - 7.7) < 0.05
+    assert sum(plan["charge_plan"]) == pytest.approx(7.7)
 
 
 def test_plan_days_align_to_utc_midnight() -> None:
@@ -152,9 +152,11 @@ def test_soc_projection_follows_plan_and_usage() -> None:
     total = sum(plan["charge_plan"])
     assert soc[0] == 50.0
     # 11 kWh charged in hour 18 -> +14.3% at hour 19
-    assert abs(soc[19] - (50.0 + 11.0 / CAPACITY * 100)) < 0.1
+    assert soc[19] == pytest.approx(50.0 + 11.0 / CAPACITY * 100, abs=0.05)
     # all planned charge in, then the 10 kWh trip in hour 32 -> -13.0% at hour 33
-    assert abs(soc[33] - (50.0 + total / CAPACITY * 100 - 10.0 / CAPACITY * 100)) < 0.2
+    assert soc[33] == pytest.approx(
+        50.0 + total / CAPACITY * 100 - 10.0 / CAPACITY * 100, abs=0.05
+    )
 
 
 def test_plan_respects_charger_cap() -> None:
@@ -182,7 +184,7 @@ def test_nightly_charges_to_target_in_window() -> None:
             assert c <= 11.0 + 1e-9
         else:
             assert c == 0.0, f"charged outside window at hour {i}"
-    assert abs(sum(plan["charge_plan"]) - need) < 1e-6
+    assert sum(plan["charge_plan"]) == pytest.approx(need)
     assert plan["next_charge_start"] is not None
     # 00:00 local is before START, so the first chargeable window hour is the
     # next local midnight
@@ -200,7 +202,7 @@ def test_nightly_recharges_each_night_after_usage() -> None:
     )
     gap = (80.0 - 75.0) / 100 * CAPACITY  # first night fills 75 -> 80
     # second night tops the 5 kWh back up; no further usage after hour 30
-    assert abs(sum(plan["charge_plan"]) - (gap + 5.0)) < 1e-6
+    assert sum(plan["charge_plan"]) == pytest.approx((gap + 5.0))
     # charging happens in two separate nights, never outside 00:00-05:00 UTC
     nights = sorted(
         {
@@ -210,7 +212,7 @@ def test_nightly_recharges_each_night_after_usage() -> None:
         }
     )
     assert len(nights) == 2
-    assert abs(plan["soc_projection"][-1] - 80.0) < 0.2
+    assert plan["soc_projection"][-1] == pytest.approx(80.0, abs=0.2)
 
 
 def test_nightly_window_uses_local_time() -> None:
@@ -369,9 +371,9 @@ def test_soc_projection_replays_elapsed_actuals() -> None:
     )
     proj = plan["soc_projection"]
     # implied SOC at midnight = 50% + (7.7 + 7.7) kWh
-    assert abs(proj[0] - (50.0 + 15.4 / cap * 100)) < 0.2
+    assert proj[0] == pytest.approx((50.0 + 15.4 / cap * 100))
     # declines to soc_now at the current hour
-    assert abs(proj[elapsed] - 50.0) < 0.2
+    assert proj[elapsed] == pytest.approx(50.0, abs=0.2)
     # flat-then-declining sanity: proj[0] > proj[elapsed]
     assert proj[0] > proj[elapsed]
 
