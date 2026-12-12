@@ -49,6 +49,7 @@ def test_plan_charge_invariants(forecast: list[float], soc: float) -> None:
     prices = [1.0] * N
     plan = plan_charge(
         START, forecast, {}, prices, soc, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, forecast),
     )
     charge = plan["charge_plan"]
     assert len(charge) == N
