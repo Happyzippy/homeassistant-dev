@@ -30,7 +30,10 @@ from custom_components.evflow.sensor import _hourly_prices  # noqa: E402
 PREMIUM_PER_DAY = 0.10  # DKK/kWh additive premium per day ahead (negative = discount)
 TARGET_SOC, MIN_SOC, CHARGER_KW, CAPACITY = 80.0, 20.0, 11.0, 77.0
 # What-if: extra synthetic trips, each ("wednesday", hour UTC, kWh); [] disables
-EXTRA_TRIPS: list[tuple[str, int, float]] = [("saturday", 12, 15.0),("sunday", 12, 10.0)]
+EXTRA_TRIPS: list[tuple[str, int, float]] = [
+    ("saturday", 12, 15.0),
+    ("sunday", 12, 10.0),
+]
 
 
 def main() -> None:
