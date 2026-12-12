@@ -128,8 +128,8 @@ async def test_user_flow_name_defaults_to_battery_device_name(
     await hass.async_block_till_done()
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert result["title"] == "Skoda Enyaq"
-    assert result["data"][CONF_NAME] == "Skoda Enyaq"
+    assert result["title"] == "Skoda Enyaq chargescheduler"
+    assert result["data"][CONF_NAME] == "Skoda Enyaq chargescheduler"
 
 
 async def test_duplicate_car_aborts(

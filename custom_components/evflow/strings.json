@@ -11,9 +11,9 @@
       },
       "name": {
         "title": "Name your car",
-        "description": "Pre-filled from the battery sensor's device name. Used as the entry title so multiple cars are distinguishable.",
+        "description": "Pre-filled from the battery sensor's device name with a 'chargescheduler' suffix. Used as the entry title so multiple cars are distinguishable.",
         "data": {
-          "name": "Car name"
+          "name": "Name"
         }
       }
     },

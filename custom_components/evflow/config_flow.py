@@ -88,9 +88,8 @@ class EvFlowConfigFlow(ConfigFlow, domain=DOMAIN):
 
         battery_sensor = self._data[CONF_BATTERY_SENSOR]
         device_name = _device_name_for_entity(self.hass, battery_sensor)
-        schema = vol.Schema(
-            {vol.Optional(CONF_NAME, default=device_name or DEFAULT_NAME): str}
-        )
+        default = f"{device_name} chargescheduler" if device_name else DEFAULT_NAME
+        schema = vol.Schema({vol.Optional(CONF_NAME, default=default): str})
         return self.async_show_form(step_id="name", data_schema=schema)
 
     @staticmethod
