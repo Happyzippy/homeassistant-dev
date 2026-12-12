@@ -630,7 +630,7 @@ async def test_bucket_key_normalizes_timezone(
 ) -> None:
     """Local-time and UTC timestamps for the same instant share a bucket."""
 
-    from custom_components.evflow.sensor import _bucket_key
+    from custom_components.evflow.forecast import bucket_key as _bucket_key
 
     utc = datetime(2026, 12, 14, 8, 30, tzinfo=UTC)  # a Monday 08:30 UTC
     local = utc.astimezone(dt_util.get_time_zone("Europe/Copenhagen"))

@@ -15,8 +15,9 @@ from __future__ import annotations
 import json
 import sys
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from zoneinfo import ZoneInfo
+
+from homeassistant.core import State
 
 sys.path.insert(0, ".")
 from custom_components.evflow.planner import (  # noqa: E402
@@ -60,24 +61,23 @@ def main() -> None:
                 avg[i] += kwh
                 extra_trip_at.append((ti, kwh))
                 break
-    ps = SimpleNamespace(
-        state=d["price_state"],
-        attributes={
-            "raw_today": [
-                {"hour": h, "price": v}
-                for h, v in zip(d["raw_today"], d["raw_today_p"])
-            ],
-            "raw_tomorrow": [
-                {"hour": h, "price": v}
-                for h, v in zip(d["raw_tomorrow"], d["raw_tomorrow_p"])
-            ],
-            "forecast": [
-                {"hour": h, "price": v} for h, v in zip(d["forecast"], d["forecast_p"])
-            ],
-        },
-    )
+    price_attrs = {
+        "raw_today": [
+            {"hour": h, "price": v}
+            for h, v in zip(d["raw_today"], d["raw_today_p"])
+        ],
+        "raw_tomorrow": [
+            {"hour": h, "price": v}
+            for h, v in zip(d["raw_tomorrow"], d["raw_tomorrow_p"])
+        ],
+        "forecast": [
+            {"hour": h, "price": v} for h, v in zip(d["forecast"], d["forecast_p"])
+        ],
+    }
     if "tariffs" in d:
-        ps.attributes["tariffs"] = d["tariffs"]
+        price_attrs["tariffs"] = d["tariffs"]
+    # a real State so the call matches _hourly_prices(state: State | None)
+    ps = State("sensor.price", str(d["price_state"]), attributes=price_attrs)
     raw = _hourly_prices(ps, n, start)
     prices = [max(0.0, p + PREMIUM_PER_DAY * (i / 24.0)) for i, p in enumerate(raw)]
     base = [max(0.0, p) for p in raw]
@@ -92,6 +92,7 @@ def main() -> None:
         MIN_SOC,
         CHARGER_KW,
         CAPACITY,
+        window_spans(start, avg, d.get("elapsed_hours", 0)),
         elapsed=d.get("elapsed_hours", 0),
     )
     cost = sum(c * base[i] for i, c in enumerate(plan["charge_plan"]))
