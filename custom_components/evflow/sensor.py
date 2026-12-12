@@ -13,7 +13,7 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_change,
 )
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -62,13 +62,17 @@ def _daytype_key(t: datetime) -> str:
     return f"{'e' if t.weekday() >= 5 else 'w'}-{t.hour}"
 
 
-class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
+class EvFlowUsageForecastSensor(SensorEntity):
     """Hourly usage forecast over a 7-day lookahead.
 
     Tracks the configured SOC sensor, converts hourly SOC deltas to kWh, and
     keeps per-(weekday, hour) running statistics with a 4-week half-life
     forgetting factor. State is the expected kWh for the current hour;
     attributes carry the full 168-hour forecast (avg and decayed max).
+
+    Internal state (buckets, day totals/max) is persisted via Store to
+    .storage/ rather than entity attributes, so the recorder does not log
+    hundreds of bucket entries on every state write.
     """
 
     _attr_has_entity_name = True
@@ -80,6 +84,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._hass = hass
         self._battery_sensor = entry.data[CONF_BATTERY_SENSOR]
         self._attr_unique_id = f"{entry.entry_id}_usage_forecast"
+        self._store: Store = Store(hass, 1, f"{DOMAIN}_{entry.entry_id}")
         # bucket key -> {"s": sum, "w": weight, "M": max, "t": iso}
         self._buckets: dict[str, dict] = {}
         self._day_totals: dict[int, dict] = {}  # weekday -> {"s","w","t"}
@@ -89,32 +94,46 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._today_usage_hourly: dict[int, float] = {}  # UTC hour -> actual kWh today
         self._prev_soc: float | None = None
 
+    async def _load_state(self) -> None:
+        """Load persisted buckets and day stats from .storage/."""
+        data = await self._store.async_load()
+        if data is None:
+            return
+        self._buckets = data.get("buckets") or {}
+        raw_totals = data.get("day_totals") or {}
+        # Backwards/forwards compatible: plain floats or {"s","w","t"} dicts
+        for k, v in raw_totals.items():
+            self._day_totals[int(k)] = (
+                v
+                if isinstance(v, dict)
+                else {"s": v, "w": 1.0, "t": dt_util.utcnow().isoformat()}
+            )
+        for k, v in (data.get("day_max") or {}).items():
+            self._day_max[int(k)] = (
+                v
+                if isinstance(v, dict)
+                else {"M": v, "t": dt_util.utcnow().isoformat()}
+            )
+
+    async def _save_state(self) -> None:
+        """Persist buckets and day stats to .storage/."""
+        await self._store.async_save(
+            {
+                "buckets": self._buckets,
+                "day_totals": {str(k): v for k, v in self._day_totals.items()},
+                "day_max": {str(k): v for k, v in self._day_max.items()},
+            }
+        )
+
     async def async_added_to_hass(self) -> None:
-        """Restore buckets, backfill from history if empty, then track SOC."""
-        last = await self.async_get_last_state()
-        if last is not None:
-            for key, b in (last.attributes.get("buckets") or {}).items():
-                self._buckets[key] = b
-            raw_totals = last.attributes.get("day_totals") or {}
-            # Backwards/forwards compatible: plain floats or {"s","w","t"} dicts
-            for k, v in raw_totals.items():
-                self._day_totals[int(k)] = (
-                    v
-                    if isinstance(v, dict)
-                    else {"s": v, "w": 1.0, "t": dt_util.utcnow().isoformat()}
-                )
-            for k, v in (last.attributes.get("day_max") or {}).items():
-                self._day_max[int(k)] = (
-                    v
-                    if isinstance(v, dict)
-                    else {"M": v, "t": dt_util.utcnow().isoformat()}
-                )
+        """Load persisted state, backfill from history, then track SOC."""
+        await self._load_state()
 
         state = self._hass.states.get(self._battery_sensor)
         if state is not None and state.state not in ("unknown", "unavailable"):
             self._prev_soc = float(state.state)
 
-        # Always re-seed from history on setup: restored buckets are only a
+        # Always re-seed from history on setup: persisted buckets are only a
         # fallback if the recorder is unavailable, and _today_usage_hourly (the
         # elapsed hours' actuals) is only populated by the backfill.
         await self._backfill_from_history()
@@ -134,6 +153,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
         self._buckets.clear()
         await self._backfill_from_history()
         self._refresh()
+        await self._save_state()
         self.async_write_ha_state()
 
     async def _backfill_from_history(self) -> None:
@@ -276,6 +296,7 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
             self._record_day_max(ended.weekday(), self._day_usage_kwh, now)
             self._day_usage_kwh = 0.0
         self._refresh()
+        self._hass.async_create_task(self._save_state())
         self.async_write_ha_state()
 
     def _record_day_total(self, wd: int, total_kwh: float, now: datetime) -> None:
@@ -385,7 +406,6 @@ class EvFlowUsageForecastSensor(SensorEntity, RestoreEntity):
                 str(k): round(v["s"] / v["w"], 2) for k, v in self._day_totals.items()
             },
             "day_max": {str(k): round(v["M"], 2) for k, v in self._day_max.items()},
-            "buckets": self._buckets,
         }
 
 

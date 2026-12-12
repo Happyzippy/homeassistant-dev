@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -30,8 +31,9 @@ async def _setup(hass: HomeAssistant, entry_data: dict) -> None:
 
 
 def _bucket_sums(hass: HomeAssistant) -> list[float]:
-    state = hass.states.get(SENSOR)
-    return [b["s"] / b["w"] for b in state.attributes["buckets"].values()]
+    entry_id = next(iter(hass.data[DOMAIN]))
+    sensor = hass.data[DOMAIN][entry_id]
+    return [b["s"] / b["w"] for b in sensor._buckets.values()]
 
 
 async def test_forecast_sensor_created(
@@ -97,7 +99,8 @@ async def test_backfill_service(
     from homeassistant.core import State
 
     await _setup(hass, entry_data)
-    assert hass.states.get(SENSOR).attributes["buckets"] == {}
+    entry_id = next(iter(hass.data[DOMAIN]))
+    assert hass.data[DOMAIN][entry_id]._buckets == {}
 
     now = dt_util.utcnow()
     states = [
@@ -176,8 +179,8 @@ async def test_backfill_aggregates_soc_steps_per_hour(
     ):
         await _setup(hass, entry_data)
 
-    state = hass.states.get(SENSOR)
-    buckets = state.attributes["buckets"]
+    entry_id = next(iter(hass.data[DOMAIN]))
+    buckets = hass.data[DOMAIN][entry_id]._buckets
     # Single sample bleeds to all 5 workdays at that hour
     h = hour_start.hour
     workday_buckets = [
@@ -248,7 +251,8 @@ async def test_backfill_specific_wins_daytype_fills_gaps(
     ):
         await _setup(hass, entry_data)
 
-    buckets = hass.states.get(SENSOR).attributes["buckets"]
+    entry_id = next(iter(hass.data[DOMAIN]))
+    buckets = hass.data[DOMAIN][entry_id]._buckets
     monday_bucket = buckets[f"0-{h}"]
     # Monday has 3 samples: keeps its own value, not blended
     assert monday_bucket["w"] == 3.0
@@ -285,7 +289,8 @@ async def test_backfill_min_samples_threshold(
     ):
         await _setup(hass, entry_data)
 
-    bucket = hass.states.get(SENSOR).attributes["buckets"][f"0-{h}"]
+    entry_id = next(iter(hass.data[DOMAIN]))
+    bucket = hass.data[DOMAIN][entry_id]._buckets[f"0-{h}"]
     assert bucket["w"] == 0.5  # day-type fill, not the single sample
 
 
@@ -644,9 +649,10 @@ async def test_forgetting_factor_decays_old_samples(
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(weeks=8, minutes=65))
     await hass.async_block_till_done()
 
-    state = hass.states.get(SENSOR)
+    entry_id = next(iter(hass.data[DOMAIN]))
+    sensor = hass.data[DOMAIN][entry_id]
     lam = 0.5**0.25  # LAMBDA_PER_WEEK
-    for b in state.attributes["buckets"].values():
+    for b in sensor._buckets.values():
         assert b["w"] == pytest.approx(lam**8 + 1.0)
 
 
@@ -830,7 +836,8 @@ async def test_backfill_recorder_failure(
 
     state = hass.states.get(SENSOR)
     assert state is not None
-    assert state.attributes["buckets"] == {}
+    entry_id = next(iter(hass.data[DOMAIN]))
+    assert hass.data[DOMAIN][entry_id]._buckets == {}
 
 
 async def test_soc_unknown_state_ignored(
@@ -868,33 +875,24 @@ async def test_charge_plan_sensor_unparseable_soc(
     assert isinstance(state.attributes["charge_plan"], list)
 
 
-async def test_restore_state_new_format(
+async def test_load_state_new_format(
     hass: HomeAssistant, entry_data: dict
 ) -> None:
-    """async_added_to_hass restores new-format dict buckets/day_totals/day_max."""
-    from homeassistant.core import State
-
+    """async_added_to_hass loads new-format dict buckets/day_totals/day_max
+    from the Store."""
     from custom_components.evflow.sensor import EvFlowUsageForecastSensor
 
-    restored = State(
-        SENSOR,
-        "1.0",
-        attributes={
-            "buckets": {"0-8": {"s": 10.0, "w": 2.0, "t": "2026-01-05T08:00:00+00:00"}},
-            "day_totals": {
-                "0": {"s": 12.0, "w": 3.0, "t": "2026-01-05T00:00:00+00:00"}
-            },
-            "day_max": {"0": {"M": 15.0, "t": "2026-01-05T00:00:00+00:00"}},
-        },
-    )
+    stored = {
+        "buckets": {"0-8": {"s": 10.0, "w": 2.0, "t": "2026-01-05T08:00:00+00:00"}},
+        "day_totals": {"0": {"s": 12.0, "w": 3.0, "t": "2026-01-05T00:00:00+00:00"}},
+        "day_max": {"0": {"M": 15.0, "t": "2026-01-05T00:00:00+00:00"}},
+    }
 
-    async def fake_last_state(self):
-        return restored
+    async def fake_load(self):
+        return stored
 
     with (
-        patch.object(
-            EvFlowUsageForecastSensor, "async_get_last_state", new=fake_last_state
-        ),
+        patch.object(Store, "async_load", new=fake_load),
         patch.object(
             EvFlowUsageForecastSensor, "_backfill_from_history", new=AsyncMock()
         ),
@@ -909,27 +907,19 @@ async def test_restore_state_new_format(
     assert sensor._day_max[0]["M"] == 15.0
 
 
-async def test_restore_state_legacy_float_format(
+async def test_load_state_legacy_float_format(
     hass: HomeAssistant, entry_data: dict
 ) -> None:
     """Legacy plain-float day_totals/day_max are wrapped into the new format."""
-    from homeassistant.core import State
-
     from custom_components.evflow.sensor import EvFlowUsageForecastSensor
 
-    restored = State(
-        SENSOR,
-        "1.0",
-        attributes={"day_totals": {"0": 12.5}, "day_max": {"1": 20.0}},
-    )
+    stored = {"day_totals": {"0": 12.5}, "day_max": {"1": 20.0}}
 
-    async def fake_last_state(self):
-        return restored
+    async def fake_load(self):
+        return stored
 
     with (
-        patch.object(
-            EvFlowUsageForecastSensor, "async_get_last_state", new=fake_last_state
-        ),
+        patch.object(Store, "async_load", new=fake_load),
         patch.object(
             EvFlowUsageForecastSensor, "_backfill_from_history", new=AsyncMock()
         ),
@@ -943,21 +933,14 @@ async def test_restore_state_legacy_float_format(
     assert sensor._day_max[1]["M"] == 20.0
 
 
-async def test_restore_state_empty_attributes(
+async def test_load_state_empty_storage(
     hass: HomeAssistant, entry_data: dict
 ) -> None:
-    """A restored state without the attributes restores to empty dicts."""
-    from homeassistant.core import State
-
+    """No persisted data in the Store restores to empty dicts."""
     from custom_components.evflow.sensor import EvFlowUsageForecastSensor
 
-    async def fake_last_state(self):
-        return State(SENSOR, "unknown")
-
     with (
-        patch.object(
-            EvFlowUsageForecastSensor, "async_get_last_state", new=fake_last_state
-        ),
+        patch.object(Store, "async_load", new=AsyncMock(return_value=None)),
         patch.object(
             EvFlowUsageForecastSensor, "_backfill_from_history", new=AsyncMock()
         ),
@@ -969,6 +952,43 @@ async def test_restore_state_empty_attributes(
     assert sensor._buckets == {}
     assert sensor._day_totals == {}
     assert sensor._day_max == {}
+
+
+async def test_save_state_persists_buckets_to_store(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """_save_state writes buckets/day_totals/day_max to the Store."""
+    await _setup(hass, entry_data)
+    entry_id = next(iter(hass.data[DOMAIN]))
+    sensor = hass.data[DOMAIN][entry_id]
+    sensor._record("0-8", 7.7, dt_util.utcnow())
+    sensor._record_day_total(0, 7.7, dt_util.utcnow())
+    sensor._record_day_max(0, 7.7, dt_util.utcnow())
+    await sensor._save_state()
+    await hass.async_block_till_done()
+
+    data = await sensor._store.async_load()
+    assert data["buckets"]["0-8"]["s"] == 7.7
+    assert data["day_totals"]["0"]["s"] == 7.7
+    assert data["day_max"]["0"]["M"] == 7.7
+
+
+async def test_buckets_not_in_state_attributes(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """Raw buckets are not exposed in entity attributes (recorder noise)."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.enyaq_battery_level", "80")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.enyaq_battery_level", "70")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=65))
+    await hass.async_block_till_done()
+
+    attrs = hass.states.get(SENSOR).attributes
+    assert "buckets" not in attrs
+    assert "forecast_avg" in attrs
+    assert "day_totals" in attrs
 
 
 async def test_prev_soc_initialized_from_battery_state_at_setup(
