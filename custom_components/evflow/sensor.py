@@ -266,6 +266,8 @@ def _hourly_prices(state: State | None, n: int, start: datetime) -> list[float]:
     mapped to the matching forecast hour, otherwise the series is aligned
     sequentially from start. Falls back to the current price flat.
     """
+    if state is None:
+        return [0.0] * n
     try:
         current = max(0.0, float(state.state))
     except TypeError, ValueError:
