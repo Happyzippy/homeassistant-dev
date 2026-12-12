@@ -20,7 +20,7 @@ from custom_components.evflow.const import (
     MIN_HOURLY_KWH,
 )
 
-SENSOR = "sensor.usage_forecast"
+SENSOR = "sensor.mock_title_usage_forecast"
 
 
 async def _setup(hass: HomeAssistant, entry_data: dict) -> None:
@@ -163,7 +163,7 @@ async def test_charging_is_not_counted_as_usage(
 
     sensor = hass.data[DOMAIN][next(iter(hass.data[DOMAIN]))]
     assert all(v >= 0 for v in sensor._today_usage_hourly.values())
-    attrs = hass.states.get("sensor.usage_forecast").attributes
+    attrs = hass.states.get("sensor.mock_title_usage_forecast").attributes
     elapsed = attrs["elapsed_hours"]
     assert all(v >= 0 for v in attrs["forecast_avg"][:elapsed])
 
@@ -536,7 +536,7 @@ async def test_charge_plan_sensor_created(
 ) -> None:
     """The charge plan sensor exists next to the forecast sensor."""
     await _setup(hass, entry_data)
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert state is not None
     assert "charge_plan" in state.attributes
     assert "windows" in state.attributes
@@ -548,7 +548,7 @@ async def test_charge_plan_sensor_created(
     plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
-    assert hass.states.get("sensor.charge_plan").state == "none"
+    assert hass.states.get("sensor.mock_title_charge_plan").state == "none"
 
 
 async def test_charge_plan_follows_forecast(
@@ -580,7 +580,7 @@ async def test_charge_plan_follows_forecast(
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
 
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert state.state != "none"
     assert any(v > 0 for v in state.attributes["charge_plan"])
     assert state.attributes["windows"]
@@ -779,7 +779,7 @@ async def test_charge_plan_sensor_lp_option(
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert state is not None
     assert state.attributes["planner"] == "lp"
     assert isinstance(state.attributes["charge_plan"], list)
@@ -800,7 +800,7 @@ async def test_lp_plan_reports_window_spans_as_windows(
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    attrs = hass.states.get("sensor.charge_plan").attributes
+    attrs = hass.states.get("sensor.mock_title_charge_plan").attributes
     assert attrs["planner"] == "lp"
     start = datetime.fromisoformat(attrs["forecast_start"])
     for w in attrs["windows"]:
@@ -897,7 +897,7 @@ async def test_charge_plan_sensor_unparseable_soc(
     plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert state is not None
     assert isinstance(state.attributes["charge_plan"], list)
 
@@ -1060,7 +1060,7 @@ async def test_charge_plan_none_when_forecast_empty(
     plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert state.state == "none"
     assert state.attributes["charge_plan"] == []
     assert state.attributes["windows"] == []
@@ -1106,7 +1106,7 @@ async def test_charge_plan_lp_falls_back_to_heuristic_on_runtime_error(
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
 
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert state.attributes["planner"] == "heuristic"
     assert state.state != "none"
     assert any(v > 0 for v in state.attributes["charge_plan"])
@@ -1124,7 +1124,7 @@ async def test_charge_windows_sensor_created(
     from custom_components.evflow.planner import window_spans
 
     await _setup(hass, entry_data)
-    state = hass.states.get("sensor.charge_windows")
+    state = hass.states.get("sensor.mock_title_charge_windows")
     assert state is not None
     assert "windows" in state.attributes
     assert "next_window_start" in state.attributes
@@ -1172,7 +1172,7 @@ async def test_charge_windows_follows_forecast_trips(
     windows_sensor.async_write_ha_state()
     await hass.async_block_till_done()
 
-    state = hass.states.get("sensor.charge_windows")
+    state = hass.states.get("sensor.mock_title_charge_windows")
     fattrs = hass.states.get(SENSOR).attributes
     start = datetime.fromisoformat(fattrs["forecast_start"])
     spans = window_spans(start, fattrs["forecast_avg"], fattrs["elapsed_hours"])
@@ -1204,7 +1204,7 @@ async def test_charge_windows_none_when_forecast_empty(
     windows_sensor._recalc()
     windows_sensor.async_write_ha_state()
     await hass.async_block_till_done()
-    state = hass.states.get("sensor.charge_windows")
+    state = hass.states.get("sensor.mock_title_charge_windows")
     assert state.state == "none"
     assert state.attributes["windows"] == []
     assert state.attributes["next_window_start"] is None
@@ -1254,7 +1254,7 @@ async def test_plan_sensor_consumes_windows_sensor_attrs(
     plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert any(v > 0 for v in state.attributes["charge_plan"])
     for i, v in enumerate(state.attributes["charge_plan"]):
         if v > 0:
@@ -1280,6 +1280,6 @@ async def test_plan_sensor_recalc_never_calls_window_spans(
         plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
-    state = hass.states.get("sensor.charge_plan")
+    state = hass.states.get("sensor.mock_title_charge_plan")
     assert state is not None
     assert isinstance(state.attributes["charge_plan"], list)
