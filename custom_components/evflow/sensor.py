@@ -457,12 +457,86 @@ def _hourly_prices(state, n: int, start: datetime) -> list[float]:
     return prices
 
 
+class EvFlowChargeWindowsSensor(SensorEntity):
+    """Charge windows derived from the usage forecast.
+
+    The only runtime caller of window_spans(): every UTC calendar day gets a
+    window from arrival home to the day's first departure. State is the ISO
+    time of the next window's start (or "none"); attributes carry the window
+    spans as {"start", "end"} ISO pairs plus next_window_start. The charge
+    plan sensor consumes these attributes as its planning input.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Charge windows"
+    _attr_icon = "mdi:clock-outline"
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, forecast_sensor
+    ) -> None:
+        self._hass = hass
+        self._forecast_sensor = forecast_sensor
+        self._attr_unique_id = f"{entry.entry_id}_charge_windows"
+
+    async def async_added_to_hass(self) -> None:
+        """Recompute windows on forecast changes and every hour."""
+        self.async_on_remove(
+            async_track_state_change_event(
+                self._hass,
+                [self._forecast_sensor.entity_id],
+                self._on_change,
+            )
+        )
+        self.async_on_remove(
+            async_track_time_change(self._hass, self._on_change, minute=0, second=0)
+        )
+        self._recalc()
+
+    @callback
+    def _on_change(self, event_or_now) -> None:
+        """Recompute the windows."""
+        self._recalc()
+        self.async_write_ha_state()
+
+    def _recalc(self) -> None:
+        """Compute window spans from the current forecast."""
+        attrs = self._forecast_sensor._attr_extra_state_attributes or {}
+        forecast_avg = attrs.get("forecast_avg") or []
+        if not forecast_avg:
+            self._attr_native_value = "none"
+            self._attr_extra_state_attributes = {
+                "forecast_start": None,
+                "windows": [],
+                "next_window_start": None,
+            }
+            return
+        start = datetime.fromisoformat(attrs["forecast_start"])
+        elapsed = attrs.get("elapsed_hours", 0)
+        spans = window_spans(start, forecast_avg, elapsed)
+        windows = [
+            {
+                "start": (start + timedelta(hours=w0)).isoformat(),
+                "end": (start + timedelta(hours=w1)).isoformat(),
+            }
+            for w0, w1 in spans
+        ]
+        next_start = windows[0]["start"] if windows else None
+        self._attr_native_value = next_start or "none"
+        self._attr_extra_state_attributes = {
+            "forecast_start": attrs["forecast_start"],
+            "windows": windows,
+            "next_window_start": next_start,
+        }
+
+
 class EvFlowChargePlanSensor(SensorEntity):
-    """Advisory charge plan derived from the usage forecast and prices.
+    """Advisory charge plan derived from the usage forecast, charge windows,
+    and prices.
 
     State is the ISO time of the next planned charge start (or "none").
     Attributes carry the 168-hour charge_plan (kWh/h) and the charge
-    windows with their deadlines.
+    windows with their deadlines. Windows are an input here: the sensor
+    reads them from the charge-windows sensor and never detects them itself.
     """
 
     _attr_has_entity_name = True
@@ -470,10 +544,11 @@ class EvFlowChargePlanSensor(SensorEntity):
     _attr_icon = "mdi:ev-station"
 
     def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, forecast_sensor
+        self, hass: HomeAssistant, entry: ConfigEntry, forecast_sensor, windows_sensor
     ) -> None:
         self._hass = hass
         self._forecast_sensor = forecast_sensor
+        self._windows_sensor = windows_sensor
         self._battery_sensor = entry.data[CONF_BATTERY_SENSOR]
         self._price_sensor = entry.data[CONF_PRICE_SENSOR]
         self._attr_unique_id = f"{entry.entry_id}_charge_plan"
@@ -501,6 +576,7 @@ class EvFlowChargePlanSensor(SensorEntity):
                     self._battery_sensor,
                     self._price_sensor,
                     self._forecast_sensor.entity_id,
+                    self._windows_sensor.entity_id,
                 ],
                 self._on_change,
             )
@@ -516,8 +592,26 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._recalc()
         self.async_write_ha_state()
 
+    def _window_spans(self, start: datetime) -> list[tuple[int, int]]:
+        """Window hour spans from the charge-windows sensor's attributes.
+
+        The plan never detects windows itself: it parses the {start, end} ISO
+        pairs back into (w0, w1) hour indices relative to the forecast start.
+        """
+        wattrs = self._windows_sensor._attr_extra_state_attributes or {}
+        spans: list[tuple[int, int]] = []
+        for w in wattrs.get("windows") or []:
+            w0 = int(
+                (datetime.fromisoformat(w["start"]) - start).total_seconds() // 3600
+            )
+            w1 = int(
+                (datetime.fromisoformat(w["end"]) - start).total_seconds() // 3600
+            )
+            spans.append((w0, w1))
+        return spans
+
     def _recalc(self) -> None:
-        """Run the planner over the current forecast, prices, and SOC."""
+        """Run the planner over the current forecast, windows, prices, and SOC."""
         attrs = self._forecast_sensor._attr_extra_state_attributes or {}
         forecast_avg = attrs.get("forecast_avg") or []
         day_max_raw = attrs.get("day_max") or {}
@@ -532,6 +626,7 @@ class EvFlowChargePlanSensor(SensorEntity):
             return
         day_max = {int(k): float(v) for k, v in day_max_raw.items()}
         start = datetime.fromisoformat(attrs["forecast_start"])
+        spans = self._window_spans(start)
         price_state = self._hass.states.get(self._price_sensor)
         prices = (
             _hourly_prices(price_state, len(forecast_avg), start)
@@ -553,8 +648,8 @@ class EvFlowChargePlanSensor(SensorEntity):
         plan: dict | None = None
         planner_used = PLANNER_HEURISTIC if self._planner != PLANNER_LP else PLANNER_LP
         if self._planner == PLANNER_LP:
-            # LP constrained to the same charge windows as the heuristic
-            # planner (scipy is a manifest requirement; imported lazily in
+            # LP constrained to the charge windows from the charge-windows
+            # sensor (scipy is a manifest requirement; imported lazily in
             # plan_charge_lp). If the window constraint makes it infeasible,
             # fall back to the heuristic plan rather than failing the sensor.
             try:
@@ -570,16 +665,15 @@ class EvFlowChargePlanSensor(SensorEntity):
                     self._target_soc,
                     day_max,
                     elapsed,
-                    win_spans=window_spans(start, forecast_avg, elapsed),
+                    win_spans=spans,
                 )
             except RuntimeError:
                 _LOGGER.warning("LP planner infeasible; falling back to heuristic")
                 plan = None
                 planner_used = PLANNER_HEURISTIC
             else:
-                # The LP charges only inside win_spans, so report those as the
-                # windows (same shape as the heuristic planner's windows).
-                spans = window_spans(start, forecast_avg, elapsed)
+                # The LP charges only inside the windows, so report those as
+                # the windows (same shape as the heuristic planner's windows).
                 plan["windows"] = [
                     {
                         "start": (start + timedelta(hours=w0)).isoformat(),
@@ -603,6 +697,7 @@ class EvFlowChargePlanSensor(SensorEntity):
                 self._min_soc,
                 self._charger_kw,
                 BATTERY_CAPACITY_KWH,
+                spans,
                 elapsed=elapsed,
             )
         self._attr_native_value = plan["next_charge_start"] or "none"
@@ -624,9 +719,11 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the EV Flow usage forecast and charge plan sensors."""
+    """Set up the EV Flow forecast, charge-windows, and charge-plan sensors."""
     sensor = EvFlowUsageForecastSensor(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = sensor
-    plan_sensor = EvFlowChargePlanSensor(hass, entry, sensor)
+    windows_sensor = EvFlowChargeWindowsSensor(hass, entry, sensor)
+    hass.data[DOMAIN][f"{entry.entry_id}_windows"] = windows_sensor
+    plan_sensor = EvFlowChargePlanSensor(hass, entry, sensor, windows_sensor)
     hass.data[DOMAIN][f"{entry.entry_id}_plan"] = plan_sensor
-    async_add_entities([sensor, plan_sensor])
+    async_add_entities([sensor, windows_sensor, plan_sensor])

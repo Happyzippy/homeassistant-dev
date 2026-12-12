@@ -534,14 +534,16 @@ async def test_charge_plan_follows_forecast(
 
     entry_id = next(iter(hass.data[DOMAIN]))
     forecast = hass.data[DOMAIN][entry_id]
+    windows_sensor = hass.data[DOMAIN][f"{entry_id}_windows"]
     plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
 
-    # Inject a trip into tomorrow's calendar day and refresh both sensors
+    # Inject a trip into tomorrow's calendar day and refresh all sensors
     now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
     trip = now + timedelta(hours=30)
     forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
     forecast._day_max[trip.weekday()] = {"M": 30.0, "t": now.isoformat()}
     forecast._refresh()
+    windows_sensor._recalc()
     plan_sensor._recalc()
     plan_sensor.async_write_ha_state()
     await hass.async_block_till_done()
@@ -1035,11 +1037,13 @@ async def test_charge_plan_lp_falls_back_to_heuristic_on_runtime_error(
 
     entry_id = next(iter(hass.data[DOMAIN]))
     forecast = hass.data[DOMAIN][entry_id]
+    windows_sensor = hass.data[DOMAIN][f"{entry_id}_windows"]
     plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
     now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
     trip = now + timedelta(hours=30)
     forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
     forecast._refresh()
+    windows_sensor._recalc()
 
     with patch(
         "custom_components.evflow.sensor.plan_charge_lp",
@@ -1053,3 +1057,168 @@ async def test_charge_plan_lp_falls_back_to_heuristic_on_runtime_error(
     assert state.attributes["planner"] == "heuristic"
     assert state.state != "none"
     assert any(v > 0 for v in state.attributes["charge_plan"])
+
+
+# ---------------------------------------------------------------------------
+# Charge windows sensor tests (Issue #21)
+# ---------------------------------------------------------------------------
+
+
+async def test_charge_windows_sensor_created(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """sensor.charge_windows exists and exposes windows / next_window_start."""
+    from custom_components.evflow.planner import window_spans
+
+    await _setup(hass, entry_data)
+    state = hass.states.get("sensor.charge_windows")
+    assert state is not None
+    assert "windows" in state.attributes
+    assert "next_window_start" in state.attributes
+
+    attrs = hass.states.get(SENSOR).attributes
+    start = datetime.fromisoformat(attrs["forecast_start"])
+    expected = window_spans(start, attrs["forecast_avg"], attrs["elapsed_hours"])
+    expected_windows = [
+        {
+            "start": (start + timedelta(hours=w0)).isoformat(),
+            "end": (start + timedelta(hours=w1)).isoformat(),
+        }
+        for w0, w1 in expected
+    ]
+    assert state.attributes["windows"] == expected_windows
+    assert state.attributes["next_window_start"] == expected_windows[0]["start"]
+    assert state.state == expected_windows[0]["start"]
+
+
+async def test_charge_windows_follows_forecast_trips(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """The windows sensor recomputes its spans from the current forecast:
+    two trips on one day split the merged window into separate spans."""
+    from custom_components.evflow.planner import window_spans
+
+    await _setup(hass, entry_data)
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    windows_sensor = hass.data[DOMAIN][f"{entry_id}_windows"]
+
+    # Freeze "now" at 2026-12-11 15:00 UTC (elapsed = 15, horizon starts at
+    # midnight): trips at hours 30 and 32 both land in the Dec-12 segment.
+    now = datetime(2026, 12, 11, 15, 0, tzinfo=UTC)
+    with patch("custom_components.evflow.sensor.dt_util.utcnow", return_value=now):
+        for h in (30, 32):
+            trip = now.replace(hour=0) + timedelta(hours=h)
+            forecast._record(
+                f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1)
+            )
+        forecast._refresh()
+        windows_sensor._recalc()
+    windows_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.charge_windows")
+    fattrs = forecast._attr_extra_state_attributes
+    start = datetime.fromisoformat(fattrs["forecast_start"])
+    spans = window_spans(start, fattrs["forecast_avg"], fattrs["elapsed_hours"])
+    expected = [
+        {
+            "start": (start + timedelta(hours=w0)).isoformat(),
+            "end": (start + timedelta(hours=w1)).isoformat(),
+        }
+        for w0, w1 in spans
+    ]
+    # the two same-day trips split the horizon into two windows
+    assert len(spans) == 2
+    assert state.state != "none"
+    assert state.attributes["windows"] == expected
+    assert state.attributes["next_window_start"] == expected[0]["start"]
+
+
+async def test_charge_windows_none_when_forecast_empty(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """With an empty forecast the windows sensor reports none and no windows."""
+    await _setup(hass, entry_data)
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    windows_sensor = hass.data[DOMAIN][f"{entry_id}_windows"]
+    forecast._attr_extra_state_attributes = {}
+    windows_sensor._recalc()
+    windows_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.charge_windows")
+    assert state.state == "none"
+    assert state.attributes["windows"] == []
+    assert state.attributes["next_window_start"] is None
+
+
+async def test_plan_sensor_consumes_windows_sensor_attrs(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """The plan sensor charges only inside the spans published by the
+    charge-windows sensor — patch those attrs and the plan follows them."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.energi_data_service", "1.5")
+    hass.states.async_set("sensor.enyaq_battery_level", "40")
+    await hass.async_block_till_done()
+
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    windows_sensor = hass.data[DOMAIN][f"{entry_id}_windows"]
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+
+    now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    trip = now + timedelta(hours=30)
+    forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
+    forecast._day_max[trip.weekday()] = {"M": 30.0, "t": now.isoformat()}
+    forecast._refresh()
+
+    fattrs = forecast._attr_extra_state_attributes
+    start = datetime.fromisoformat(fattrs["forecast_start"])
+    # Restrict the published windows to hours 40..50 of the horizon
+    custom = [
+        {
+            "start": (start + timedelta(hours=40)).isoformat(),
+            "end": (start + timedelta(hours=50)).isoformat(),
+        }
+    ]
+    windows_sensor._attr_extra_state_attributes = {
+        "forecast_start": fattrs["forecast_start"],
+        "windows": custom,
+        "next_window_start": custom[0]["start"],
+    }
+    assert plan_sensor._window_spans(start) == [(40, 50)]
+
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.charge_plan")
+    assert any(v > 0 for v in state.attributes["charge_plan"])
+    for i, v in enumerate(state.attributes["charge_plan"]):
+        if v > 0:
+            assert 40 <= i < 50, f"charged outside the published window at hour {i}"
+
+
+async def test_plan_sensor_recalc_never_calls_window_spans(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """The plan path must not call window_spans() — windows come from the
+    charge-windows sensor's attributes only."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.energi_data_service", "1.5")
+    hass.states.async_set("sensor.enyaq_battery_level", "40")
+    await hass.async_block_till_done()
+    entry_id = next(iter(hass.data[DOMAIN]))
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+
+    with patch(
+        "custom_components.evflow.sensor.window_spans",
+        side_effect=AssertionError("plan path called window_spans"),
+    ):
+        plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.charge_plan")
+    assert state is not None
+    assert isinstance(state.attributes["charge_plan"], list)

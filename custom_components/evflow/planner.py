@@ -161,13 +161,17 @@ def plan_charge(
     min_soc: float,
     charger_kw: float,
     capacity_kwh: float,
+    win_spans: list[tuple[int, int]],
     elapsed: int = 0,
 ) -> dict:
     """Plan charging over the forecast horizon.
 
-    ``elapsed`` is the number of leading hours that are already past (the
-    horizon starts at UTC midnight and elapsed hours carry actuals); they are
-    never charge hours and never count as departures.
+    ``win_spans`` are the charge-window hour spans (as from window_spans,
+    computed by the charge-windows sensor): charging is planned inside them
+    and they are reported back as the plan's ``windows``. ``elapsed`` is the
+    number of leading hours that are already past (the horizon starts at UTC
+    midnight and elapsed hours carry actuals); they are never charge hours
+    and never count as departures.
 
     Days are UTC calendar days (midnight-aligned). Every calendar day gets
     a charge window, anchored at its midnight: it grows backwards to the last
@@ -203,9 +207,9 @@ def plan_charge(
         _fill_cheapest(charge, prices, free_hours, min_kwh - soc_kwh, charger_kw)
         soc_kwh = min_kwh
 
-    # Charge windows: one per calendar day, anchored at its midnight (see
-    # window_spans). A day with no departure merges with the next day's window.
-    win_spans = window_spans(start, forecast_avg, elapsed)
+    # Charge windows come in as win_spans (computed by the charge-windows
+    # sensor from the same forecast); a day with no departure merges with the
+    # next day's window.
 
     # Running SOC estimate so each window accounts for charging and driving
     # in all previous windows, not just the starting SOC.
@@ -343,7 +347,8 @@ def plan_charge_lp(
     target_soc: float = 80.0,
     day_max: dict[int, float] | None = None,
     elapsed: int = 0,
-    win_spans: list[tuple[int, int]] | None = None,
+    *,
+    win_spans: list[tuple[int, int]],
 ) -> dict:
     """LP planner: true cost minimum over the horizon via scipy.linprog.
 
@@ -362,9 +367,9 @@ def plan_charge_lp(
     drifts past 80% when it pays. Hours with any forecast
     usage are not chargeable. ``elapsed`` leading hours are history already
     reflected in ``soc_now``: never chargeable and their usage is not
-    subtracted again. When ``win_spans`` is given (as from window_spans),
-    charging is restricted to those hours. scipy is imported lazily so the
-    deployed integration does not depend on it.
+    subtracted again. ``win_spans`` (as from window_spans, computed by the
+    charge-windows sensor) restricts charging to those hours. scipy is
+    imported lazily so the deployed integration does not depend on it.
 
     Same output shape as plan_charge.
     """
@@ -419,11 +424,7 @@ def plan_charge_lp(
     # fills to full before a long day instead of stopping at target.
     soft_floor_level = min(min_soc, 10.0)
     target_kwh = target_soc / 100.0 * capacity_kwh
-    spans = (
-        win_spans
-        if win_spans is not None
-        else window_spans(start, forecast_avg, elapsed)
-    )
+    spans = win_spans
     ceil_level = [target_soc] * n
     for w0, w1 in spans:
         req = _day_requirement(start, usage, day_max or {}, min(w1, n) - 1)

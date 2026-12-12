@@ -37,7 +37,10 @@ def test_plan_charges_before_deadline_in_window() -> None:
     avg = _avg_with_trips({8: 10.0, 32: 10.0})  # Mon 14:00, Tue 14:00
     day_max = {0: 20.0, 1: 25.0}
     prices = [1.0] * 168
-    plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
 
     # days merge: one window from hour 0 (segment-0 midnight) to the deadline
     assert len(plan["windows"]) == 1
@@ -58,7 +61,10 @@ def test_plan_prefers_cheapest_hours() -> None:
     day_max = {1: 11.0}
     prices = [1.0] * 168
     prices[20] = 0.1  # cheapest free hour, but it has usage -> must be skipped
-    plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     # safety need is negative (soc 50% covers day_max 11 + min 15.4), so only
     # the arbitrage overcharge runs, and only in the below-average hour 20
     assert plan["charge_plan"][20] == 11.0
@@ -69,7 +75,10 @@ def test_plan_prefers_cheapest_hours() -> None:
 def test_plan_no_trips_tops_up_to_target() -> None:
     """No forecast trips: opportunistic charge to target SOC, cheapest hours."""
     avg = [0.0] * 168
-    plan = plan_charge(START, avg, {}, [1.0] * 168, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, {}, [1.0] * 168, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     # (80-50)% of 77 kWh = 23.1 kWh -> 11 + 11 + 1.1; one merged window
     assert plan["charge_plan"][0] == 11.0
     assert plan["charge_plan"][1] == 11.0
@@ -84,7 +93,10 @@ def test_plan_respects_min_soc_floor_first() -> None:
     prices = [1.0] * 168
     prices[3] = 0.1
     # target == current SOC so the opportunistic top-up adds nothing
-    plan = plan_charge(START, avg, {}, prices, 10.0, 10.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, {}, prices, 10.0, 10.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     # (20-10)% of 77 = 7.7 kWh deficit, cheapest free hour is hour 3
     assert plan["charge_plan"][3] == 7.7
     assert sum(plan["charge_plan"]) == pytest.approx(7.7)
@@ -95,7 +107,10 @@ def test_plan_days_align_to_utc_midnight() -> None:
     avg = _avg_with_trips({6: 5.0, 22: 10.0})  # Mon 12:00, Tue 04:00 UTC
     day_max = {0: 5.0, 1: 15.0}
     prices = [1.0] * 168
-    plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     # Mon 12:00 is a departure of the partial first day; the window opens at
     # hour 0 and merges forward across days with no later departure.
     assert len(plan["windows"]) == 1
@@ -115,7 +130,10 @@ def test_post_midnight_return_counts_as_arrival() -> None:
     )  # Tue 01:00 (return), Tue 08:00 (departure)
     day_max = {1: 20.0}
     prices = [1.0] * 168
-    plan = plan_charge(start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(start, avg),
+    )
     assert len(plan["windows"]) == 1
     # the partial first day anchors at its start (hour 0 = 22:00); the 01:00
     # trip is after midnight, so it counts as a return, not the window start
@@ -136,7 +154,10 @@ def test_plan_never_charges_during_forecast_usage() -> None:
     day_max = {1: 30.0}
     prices = [1.0] * 168
     prices[20] = 0.1  # hour 20 is the cheapest — must still be skipped
-    plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     assert plan["charge_plan"][20] == 0.0
     assert sum(plan["charge_plan"]) >= 7.4 - 0.05  # need scheduled elsewhere
 
@@ -147,7 +168,10 @@ def test_soc_projection_follows_plan_and_usage() -> None:
     day_max = {1: 11.0}
     prices = [1.0] * 168
     prices[18] = 0.5  # one cheap hour -> arbitrage overcharge starts there
-    plan = plan_charge(START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     soc = plan["soc_projection"]
     total = sum(plan["charge_plan"])
     assert soc[0] == 50.0
@@ -164,7 +188,8 @@ def test_plan_respects_charger_cap() -> None:
     avg = _avg_with_trips({8: 10.0, 32: 10.0})
     day_max = {0: 60.0, 1: 60.0}
     plan = plan_charge(
-        START, avg, day_max, [1.0] * 168, 50.0, 80.0, 20.0, 7.0, CAPACITY
+        START, avg, day_max, [1.0] * 168, 50.0, 80.0, 20.0, 7.0, CAPACITY,
+        window_spans(START, avg),
     )
     assert all(c <= 7.0 + 1e-9 for c in plan["charge_plan"])
     total = sum(plan["charge_plan"])
@@ -247,7 +272,10 @@ def test_lp_planner_min_cost_and_constraints() -> None:
     prices = [1.0] * 168
     prices[20] = 0.1  # cheap hour
     prices[40] = 0.2
-    plan = plan_charge_lp(START, avg, prices, 50.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge_lp(
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY,
+        win_spans=window_spans(START, avg),
+    )
     assert all(c == 0.0 for i, c in enumerate(plan["charge_plan"]) if avg[i] > 0)
     assert all(c <= 11.0 + 1e-6 for c in plan["charge_plan"])
     assert min(plan["soc_projection"][1:]) >= 20.0 - 1e-6
@@ -279,7 +307,8 @@ def test_lp_planner_soft_cap_never_exceeds_100() -> None:
         prices[i] = 0.0  # free early hours
     small = {wd: 10.0 for wd in range(7)}
     plan = plan_charge_lp(
-        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, small
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, small,
+        win_spans=window_spans(START, avg),
     )
     # soft_ceil > terminal credit, so merely-cheap energy does NOT push past 80
     assert max(plan["soc_projection"]) <= 80.0 + 1e-6
@@ -287,7 +316,8 @@ def test_lp_planner_soft_cap_never_exceeds_100() -> None:
     assert max(plan["soc_projection"]) <= 100.0 + 1e-6
     # with expensive charging the soft penalty keeps it at/below target
     plan2 = plan_charge_lp(
-        START, avg, [2.0] * 168, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, small
+        START, avg, [2.0] * 168, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, small,
+        win_spans=window_spans(START, avg),
     )
     assert max(plan2["soc_projection"]) <= 80.0 + 1e-6
 
@@ -305,7 +335,8 @@ def test_lp_fills_to_full_before_high_requirement_day() -> None:
     for i in range(24):
         prices[i] = 0.0  # free hours before the trip
     plan = plan_charge_lp(
-        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, {1: 30.0}
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, {1: 30.0},
+        win_spans=window_spans(START, avg),
     )
     assert max(plan["soc_projection"]) > 90.0
     assert max(plan["soc_projection"]) <= 100.0 + 1e-6
@@ -317,10 +348,16 @@ def test_plan_overcharge_capped_at_target_unless_day_max_exceeds() -> None:
     prices = [1.0] * 168
     prices[18] = 0.1  # cheap arbitrage hour
     # small day_max: 11 kWh < 80% of 77 kWh -> cap at 80%
-    plan = plan_charge(START, avg, {1: 11.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, {1: 11.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     assert max(plan["soc_projection"]) <= 80.0 + 0.2
     # big day_max: 70 kWh > 61.6 kWh -> full battery allowed
-    plan2 = plan_charge(START, avg, {0: 70.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY)
+    plan2 = plan_charge(
+        START, avg, {0: 70.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg),
+    )
     assert max(plan2["soc_projection"]) > 80.0
 
 
@@ -331,7 +368,8 @@ def test_elapsed_hours_are_never_charged() -> None:
     prices = [1.0] * 168
     prices[6] = 0.1  # cheapest free hour after the elapsed ones
     plan = plan_charge(
-        START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY, elapsed=6
+        START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
+        window_spans(START, avg, 6), elapsed=6,
     )
     assert all(plan["charge_plan"][i] == 0.0 for i in range(6))
     assert plan["charge_plan"][3] == 0.0  # elapsed trip hour never charged
@@ -347,7 +385,8 @@ def test_lp_masks_elapsed_hours() -> None:
     prices = [1.0] * 168
     prices[2] = 0.01  # elapsed hour uniquely cheap -> must still be skipped
     plan = plan_charge_lp(
-        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0, None, 6
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0, None, 6,
+        win_spans=window_spans(START, avg, 6),
     )
     assert plan["charge_plan"][2] == 0.0
     assert all(c == 0.0 for c in plan["charge_plan"][:6])
@@ -367,7 +406,8 @@ def test_soc_projection_replays_elapsed_actuals() -> None:
     elapsed = 15
     cap = 77.0
     plan = plan_charge(
-        start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, cap, elapsed=elapsed
+        start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, cap,
+        window_spans(start, avg, elapsed), elapsed=elapsed,
     )
     proj = plan["soc_projection"]
     # implied SOC at midnight = 50% + (7.7 + 7.7) kWh
@@ -424,7 +464,10 @@ def test_planned_trip_beyond_target_allows_full_battery() -> None:
     prices = [1.0] * n
     day_max = {1: 30.0}  # historical Tuesday worst case is below target
     cap = 77.0
-    plan = plan_charge(start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, cap)
+    plan = plan_charge(
+        start, avg, day_max, prices, 50.0, 80.0, 20.0, 11.0, cap,
+        window_spans(start, avg),
+    )
     # window covering day 0 should charge beyond the 80% target
     assert max(plan["soc_projection"]) > 80.0
 
@@ -449,6 +492,7 @@ def test_lp_soft_floor_penalizes_ending_below_min() -> None:
         CAPACITY,
         0.5,
         80.0,
+        win_spans=window_spans(datetime(2026, 12, 15, tzinfo=UTC), avg),
     )
     assert min(plan["soc_projection"]) >= 0.0 - 1e-6
     assert max(plan["soc_projection"]) <= 100.0 + 1e-6
@@ -496,7 +540,8 @@ def test_plan_charge_soc_boundaries(
     """Planner handles SOC at 0%, min, target, and 100% without crashing."""
     avg = [0.0] * 168
     plan = plan_charge(
-        START, avg, {}, [1.0] * 168, soc_now, target_soc, min_soc, 11.0, CAPACITY
+        START, avg, {}, [1.0] * 168, soc_now, target_soc, min_soc, 11.0, CAPACITY,
+        window_spans(START, avg),
     )
     assert all(c >= 0.0 for c in plan["charge_plan"])
     assert all(0.0 <= s <= 100.0 for s in plan["soc_projection"])
@@ -514,7 +559,7 @@ def test_plan_charge_elapsed_boundaries(elapsed: int) -> None:
     prices = [1.0] * 168
     plan = plan_charge(
         START, avg, {0: 10.0}, prices, 50.0, 80.0, 20.0, 11.0, CAPACITY,
-        elapsed=elapsed,
+        window_spans(START, avg, elapsed), elapsed=elapsed,
     )
     assert len(plan["charge_plan"]) == 168
     assert all(0.0 <= s <= 100.0 for s in plan["soc_projection"])
@@ -525,7 +570,10 @@ def test_plan_charge_elapsed_boundaries(elapsed: int) -> None:
 def test_plan_charge_zero_charger_power() -> None:
     """A zero-power charger schedules nothing but does not crash."""
     avg = [0.0] * 168
-    plan = plan_charge(START, avg, {}, [1.0] * 168, 10.0, 80.0, 20.0, 0.0, CAPACITY)
+    plan = plan_charge(
+        START, avg, {}, [1.0] * 168, 10.0, 80.0, 20.0, 0.0, CAPACITY,
+        window_spans(START, avg),
+    )
     assert all(c == 0.0 for c in plan["charge_plan"])
     assert plan["next_charge_start"] is None
 
@@ -701,6 +749,7 @@ def test_lp_planner_raises_on_infeasible() -> None:
         plan_charge_lp(
             datetime(2026, 12, 15, tzinfo=UTC),
             avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.5, 80.0,
+            win_spans=window_spans(datetime(2026, 12, 15, tzinfo=UTC), avg),
         )
 
 
@@ -715,7 +764,8 @@ def test_lp_raises_ceiling_to_full_for_high_requirement_window() -> None:
     for i in range(24):
         prices[i] = 0.0  # free hours before the trip
     plan = plan_charge_lp(
-        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, {1: 30.0}
+        START, avg, prices, 50.0, 20.0, 11.0, CAPACITY, 0.50, 80.0, {1: 30.0},
+        win_spans=window_spans(START, avg),
     )
     assert max(plan["soc_projection"]) > 90.0
     assert max(plan["soc_projection"]) <= 100.0 + 1e-6

@@ -1,15 +1,25 @@
-# Charging opportunities (charge plan)
+# Charging opportunities (charge windows + charge plan)
 
-`sensor.charge_plan` turns the usage forecast (`sensor.usage_forecast`)
-plus the electricity price sensor into an advisory charge schedule.
-It is a separate entity from the forecast sensor on purpose: the forecast
-owns learned statistics, the plan is a derived decision with different
-inputs and triggers. Both share `planner.py`, which is pure Python and
-unit-tested without Home Assistant.
+The pipeline is three sensors, each derived from the previous one:
+
+```
+sensor.usage_forecast  →  sensor.charge_windows  →  sensor.charge_plan
+ (learned statistics)     (window spans, OUTPUT)     (plan consumes windows as INPUT)
+```
+
+`sensor.charge_windows` is the only place window detection runs: it calls
+`window_spans()` on forecast changes and exposes the spans as its `windows`
+attribute (list of `{start, end}` ISO pairs; state is the next window's
+start or `"none"`, also in `next_window_start`). `sensor.charge_plan` never
+detects windows itself — it reads the `windows` attribute of
+`sensor.charge_windows` and passes the spans into the planner as an explicit
+parameter, then turns forecast + windows + prices into an advisory charge
+schedule. `planner.py` stays pure Python and unit-tested without Home
+Assistant.
 
 ## Inputs
 
-- `forecast_avg` (168 hourly kWh) — detects trips
+- `forecast_avg` (168 hourly kWh) — detects trips (windows sensor input)
 - `day_max` (per-weekday worst-case daily kWh) — sizes each charge
 - hourly prices from the price sensor: `raw_today`/`raw_tomorrow` for
   actuals (tariff-inclusive), the `forecast` attribute (Carnot price
@@ -58,6 +68,14 @@ If current SOC is below `min_soc`, the deficit is charged first, in the
 cheapest hours from now on, regardless of windows (fail-safe).
 
 ## Output
+
+`sensor.charge_windows`:
+
+- state: ISO time of the next window's start, or `"none"`
+- `windows`: list of `{start, end}` window spans (raw hour spans, UTC)
+- `next_window_start`: ISO time of the next window's start, or null
+
+`sensor.charge_plan`:
 
 - state: ISO time of the next planned charge start, or `"none"`
 - `charge_plan`: 168 values, kWh to charge in each hour (chartable)
