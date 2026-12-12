@@ -279,7 +279,7 @@ def _hourly_prices(state: State | None, n: int, start: datetime) -> list[float]:
         return [0.0] * n
     try:
         current = max(0.0, float(state.state))
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         current = 0.0
     prices = [current] * n
     # Merge all available series; later (more authoritative) keys win.
@@ -304,7 +304,7 @@ def _hourly_prices(state: State | None, n: int, start: datetime) -> list[float]:
                 v, h = item, None
             try:
                 v = max(0.0, float(v))  # effective price is never negative
-            except TypeError, ValueError:
+            except (TypeError, ValueError):
                 continue
             if key == "forecast" and h is not None:
                 # Carnot forecast is raw spot: EDS raw prices are spot+VAT,
@@ -554,7 +554,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         soc_state = self._hass.states.get(self._battery_sensor)
         try:
             soc = float(soc_state.state) if soc_state is not None else self._min_soc
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             soc = self._min_soc
         elapsed = attrs.get("elapsed_hours", 0)
         plan: PlanResult | None = None
