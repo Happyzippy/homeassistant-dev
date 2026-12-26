@@ -13,7 +13,7 @@ dev = [
     "pytest-asyncio",
     "pytest-cov",
     "pytest-homeassistant-custom-component",
-    "ruff>=0.17.7",
+    "ruff>=0.17.8",
     "scipy",
 ]
 
