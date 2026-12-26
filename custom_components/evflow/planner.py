@@ -495,7 +495,7 @@ def plan_charge_lp(
     if not res.success:
         raise RuntimeError(f"LP infeasible: {res.message}")
 
-    charge = [max(0.0, res.x[i]) for i in range(n)]
+    charge = [max(0.0, float(res.x[i])) for i in range(n)]
     soc = [float(res.x[n + i]) for i in range(n + 1)]
 
     windows = _charge_blocks(start, charge)

@@ -785,6 +785,49 @@ async def test_charge_plan_sensor_lp_option(
     assert isinstance(state.attributes["charge_plan"], list)
 
 
+async def test_charge_plan_lp_attributes_are_plain_floats(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """LP plan attributes must contain plain floats, never numpy scalars."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=entry_data,
+        options={"planner": "lp", "target_soc": 80.0, "min_soc": 20.0},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.energi_data_service", "1.5")
+    hass.states.async_set("sensor.enyaq_battery_level", "40")
+    await hass.async_block_till_done()
+
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    windows_sensor = hass.data[DOMAIN][f"{entry_id}_windows"]
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+    now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    trip = now + timedelta(hours=30)
+    forecast._record(f"{trip.weekday()}-{trip.hour}", 15.0, trip + timedelta(hours=1))
+    forecast._day_max[trip.weekday()] = {"M": 30.0, "t": now.isoformat()}
+    forecast._refresh()
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
+    windows_sensor._recalc()
+    windows_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+
+    attrs = hass.states.get("sensor.mock_title_charge_plan").attributes
+    assert attrs["planner"] == "lp", "LP must not fall back to heuristic here"
+    assert any(v > 0 for v in attrs["charge_plan"]), "expected a non-empty plan"
+    assert all(type(v) is float for v in attrs["charge_plan"])
+    assert all(type(v) is float for v in attrs["soc_projection"])
+    assert attrs["windows"], "expected windows"
+    assert all(type(w["kwh"]) is float for w in attrs["windows"])
+
+
 async def test_lp_plan_reports_window_spans_as_windows(
     hass: HomeAssistant, entry_data: dict
 ) -> None:
