@@ -3,3 +3,16 @@ backfill:
   description: >-
     Clear the learned hourly usage buckets and re-seed them from the
     configured battery sensor's recorder history (8 weeks).
+
+clear_override:
+  name: Clear manual override
+  description: >-
+    Clear any active manual override on EV Flow charger control switches so
+    EV Flow resumes executing the charge plan. Also resets the manual
+    charge-limit flag, so the target SoC is pushed again at the next session
+    start. Target specific charger control switches, or leave untargeted to
+    clear all of them.
+  target:
+    entity:
+      integration: evflow
+      domain: switch

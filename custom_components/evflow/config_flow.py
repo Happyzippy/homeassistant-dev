@@ -19,7 +19,9 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_SENSOR,
+    CONF_CHARGER_LIMIT,
     CONF_CHARGER_POWER_KW,
+    CONF_CHARGER_SWITCH,
     CONF_FUTURE_PRICE_PREMIUM,
     CONF_MIN_SOC,
     CONF_NAME,
@@ -49,6 +51,17 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
     }
 )
 
+STEP_CHARGER_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_CHARGER_SWITCH): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="switch")
+        ),
+        vol.Optional(CONF_CHARGER_LIMIT): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="number")
+        ),
+    }
+)
+
 
 def _device_name_for_entity(hass: HomeAssistant, entity_id: str) -> str | None:
     """Name of the device owning the entity, for pre-filling the car name."""
@@ -59,6 +72,20 @@ def _device_name_for_entity(hass: HomeAssistant, entity_id: str) -> str | None:
     if device is None:
         return None
     return device.name_by_user or device.name
+
+
+def _optional_entity_picker(
+    key: str, domain: str, current: str | None
+) -> tuple[vol.Marker, selector.EntitySelector]:
+    """Optional entity selector, pre-filled when a current value exists.
+
+    Options flow submissions replace the whole options dict, so existing
+    values must be pre-filled as defaults to survive a submit.
+    """
+    marker = vol.Optional(key, default=current) if current else vol.Optional(key)
+    return marker, selector.EntitySelector(
+        selector.EntitySelectorConfig(domain=domain)
+    )
 
 
 class EvFlowConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -74,9 +101,25 @@ class EvFlowConfigFlow(ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(user_input[CONF_BATTERY_SENSOR])
             self._abort_if_unique_id_configured()
             self._data = user_input
-            return await self.async_step_name()
+            return await self.async_step_charger()
 
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA)
+
+    async def async_step_charger(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Pick the car's charging switch and (optionally) charge limit.
+
+        EV Flow only sends commands to these entities while the charger
+        control switch is turned on — it is off by default.
+        """
+        if user_input is not None:
+            self._data.update(user_input)
+            return await self.async_step_name()
+
+        return self.async_show_form(
+            step_id="charger", data_schema=STEP_CHARGER_DATA_SCHEMA
+        )
 
     async def async_step_name(
         self, user_input: dict[str, Any] | None = None
@@ -102,7 +145,7 @@ class EvFlowConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class EvFlowOptionsFlow(OptionsFlow):
-    """Handle EV Flow options: charging targets and charger power."""
+    """Handle EV Flow options: charging targets, charger power, car entities."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -112,49 +155,57 @@ class EvFlowOptionsFlow(OptionsFlow):
             return self.async_create_entry(data=user_input)
 
         options = {**self.config_entry.options}
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    CONF_TARGET_SOC,
-                    default=options.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC),
-                ): vol.All(vol.Coerce(float), vol.Range(min=10, max=100)),
-                vol.Optional(
-                    CONF_MIN_SOC,
-                    default=options.get(CONF_MIN_SOC, DEFAULT_MIN_SOC),
-                ): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
-                vol.Optional(
-                    CONF_CHARGER_POWER_KW,
-                    default=options.get(
-                        CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW
-                    ),
-                ): vol.All(vol.Coerce(float), vol.Range(min=1, max=22)),
-                vol.Optional(
-                    CONF_FUTURE_PRICE_PREMIUM,
-                    default=options.get(
-                        CONF_FUTURE_PRICE_PREMIUM, DEFAULT_FUTURE_PRICE_PREMIUM
-                    ),
-                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
-                vol.Optional(
-                    CONF_BATTERY_CAPACITY_KWH,
-                    default=options.get(
-                        CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH
-                    ),
-                ): vol.All(vol.Coerce(float), vol.Range(min=1, max=500)),
-                vol.Optional(
-                    CONF_PLANNER,
-                    default=options.get(CONF_PLANNER, DEFAULT_PLANNER),
-                ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=[
-                            selector.SelectOptionDict(
-                                value=PLANNER_HEURISTIC, label="Heuristic (windows)"
-                            ),
-                            selector.SelectOptionDict(
-                                value=PLANNER_LP, label="LP min-cost (scipy)"
-                            ),
-                        ]
-                    )
+        fields: dict[vol.Marker, Any] = {
+            vol.Optional(
+                CONF_TARGET_SOC,
+                default=options.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC),
+            ): vol.All(vol.Coerce(float), vol.Range(min=10, max=100)),
+            vol.Optional(
+                CONF_MIN_SOC,
+                default=options.get(CONF_MIN_SOC, DEFAULT_MIN_SOC),
+            ): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+            vol.Optional(
+                CONF_CHARGER_POWER_KW,
+                default=options.get(
+                    CONF_CHARGER_POWER_KW, DEFAULT_CHARGER_POWER_KW
                 ),
-            }
-        )
-        return self.async_show_form(step_id="init", data_schema=schema)
+            ): vol.All(vol.Coerce(float), vol.Range(min=1, max=22)),
+            vol.Optional(
+                CONF_FUTURE_PRICE_PREMIUM,
+                default=options.get(
+                    CONF_FUTURE_PRICE_PREMIUM, DEFAULT_FUTURE_PRICE_PREMIUM
+                ),
+            ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
+            vol.Optional(
+                CONF_BATTERY_CAPACITY_KWH,
+                default=options.get(
+                    CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH
+                ),
+            ): vol.All(vol.Coerce(float), vol.Range(min=1, max=500)),
+            vol.Optional(
+                CONF_PLANNER,
+                default=options.get(CONF_PLANNER, DEFAULT_PLANNER),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[
+                        selector.SelectOptionDict(
+                            value=PLANNER_HEURISTIC, label="Heuristic (windows)"
+                        ),
+                        selector.SelectOptionDict(
+                            value=PLANNER_LP, label="LP min-cost (scipy)"
+                        ),
+                    ]
+                )
+            ),
+        }
+        # Charger pickers are optional: entries created before the switch
+        # platform existed can add (or change) them here. Options override
+        # the config-entry data; pre-fill from either so a submit keeps them.
+        for key, domain in (
+            (CONF_CHARGER_SWITCH, "switch"),
+            (CONF_CHARGER_LIMIT, "number"),
+        ):
+            current = options.get(key) or self.config_entry.data.get(key)
+            marker, picker = _optional_entity_picker(key, domain, current)
+            fields[marker] = picker
+        return self.async_show_form(step_id="init", data_schema=vol.Schema(fields))

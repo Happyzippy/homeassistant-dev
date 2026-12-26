@@ -9,6 +9,14 @@
           "price_sensor": "Electricity price sensor"
         }
       },
+      "charger": {
+        "title": "Car charging entities",
+        "description": "Select the car's charging switch and optionally its charge limit. EV Flow only sends commands to these entities while the charger control switch is turned on (off by default).",
+        "data": {
+          "charger_switch": "Car charging switch",
+          "charger_limit": "Car charge limit (optional)"
+        }
+      },
       "name": {
         "title": "Name your car",
         "description": "Pre-filled from the battery sensor's device name with a 'chargescheduler' suffix. Used as the entry title so multiple cars are distinguishable.",
@@ -32,7 +40,9 @@
           "charger_power_kw": "Charger power limit (kW)",
           "battery_capacity_kwh": "Usable battery capacity (kWh)",
           "future_price_premium": "Additive premium on prices per day ahead (DKK/kWh, 0 = off)",
-          "planner": "Charge planner (LP needs scipy)"
+          "planner": "Charge planner (LP needs scipy)",
+          "charger_switch": "Car charging switch (optional — enables charging control)",
+          "charger_limit": "Car charge limit (optional)"
         }
       }
     }

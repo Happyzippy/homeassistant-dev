@@ -67,3 +67,23 @@ MIN_SAMPLES = 3
 # not usage, so it is clamped to 0; the upper bound filters SOC glitches.
 MIN_HOURLY_KWH = 0.0
 MAX_HOURLY_KWH = 60.0
+
+# Car charging control (switch platform config keys)
+CONF_CHARGER_SWITCH = "charger_switch"
+CONF_CHARGER_LIMIT = "charger_limit"
+
+# Minimum time between any two car API commands. Every command wakes the
+# vehicle, so this is an absolute ceiling on wake-up frequency. Also used
+# as the settle window after a command: the Skoda coordinator polls every
+# 5 minutes, so a fresh command may not be visible in the car's state yet.
+MIN_COMMAND_INTERVAL = timedelta(minutes=15)
+# Consecutive "plan says stop" evaluations required before sending stop.
+STOP_HYSTERESIS_COUNT = 3
+# Minimum planned kWh in the current hour that counts as "charge this hour".
+CHARGE_THRESHOLD_KWH = 0.1
+# Auto-clear a manual override after this duration (checked on each
+# evaluation — EV Flow runs no own timers).
+OVERRIDE_TIMEOUT = timedelta(hours=4)
+# SoC within this many percentage points of the charge limit counts as the
+# car having finished charging natively at its limit (not a manual stop).
+NATIVE_FINISH_TOLERANCE_PCT = 2.0
