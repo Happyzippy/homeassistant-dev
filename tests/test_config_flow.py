@@ -15,6 +15,7 @@ from custom_components.evflow.const import (
     CONF_MIN_SOC,
     CONF_NAME,
     CONF_PLANNER,
+    CONF_PLUG_SENSOR,
     CONF_TARGET_SOC,
     DOMAIN,
     PLANNER_LP,
@@ -43,6 +44,7 @@ async def test_user_flow_creates_entry(
         {
             CONF_CHARGER_SWITCH: "switch.enyaq_charging",
             CONF_CHARGER_LIMIT: "number.enyaq_charge_limit",
+            CONF_PLUG_SENSOR: "binary_sensor.enyaq_charging_cable",
         },
     )
     await hass.async_block_till_done()
@@ -58,6 +60,7 @@ async def test_user_flow_creates_entry(
         **entry_data,
         CONF_CHARGER_SWITCH: "switch.enyaq_charging",
         CONF_CHARGER_LIMIT: "number.enyaq_charge_limit",
+        CONF_PLUG_SENSOR: "binary_sensor.enyaq_charging_cable",
         CONF_NAME: "EV Flow",
     }
 
@@ -340,6 +343,7 @@ async def test_options_flow_charger_pickers_prefilled_from_data(
             **entry_data,
             CONF_CHARGER_SWITCH: "switch.enyaq_charging",
             CONF_CHARGER_LIMIT: "number.enyaq_charge_limit",
+            CONF_PLUG_SENSOR: "binary_sensor.enyaq_charging_cable",
         },
         unique_id=entry_data[CONF_BATTERY_SENSOR],
     )
@@ -358,6 +362,7 @@ async def test_options_flow_charger_pickers_prefilled_from_data(
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_CHARGER_SWITCH] == "switch.enyaq_charging"
     assert result["data"][CONF_CHARGER_LIMIT] == "number.enyaq_charge_limit"
+    assert result["data"][CONF_PLUG_SENSOR] == "binary_sensor.enyaq_charging_cable"
 
 
 async def test_options_flow_charger_pickers_override(
@@ -377,6 +382,7 @@ async def test_options_flow_charger_pickers_override(
         {
             CONF_CHARGER_SWITCH: "switch.other_car_charging",
             CONF_CHARGER_LIMIT: "number.other_car_limit",
+            CONF_PLUG_SENSOR: "binary_sensor.other_car_cable",
         },
     )
     await hass.async_block_till_done()
@@ -384,6 +390,7 @@ async def test_options_flow_charger_pickers_override(
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_CHARGER_SWITCH] == "switch.other_car_charging"
     assert result["data"][CONF_CHARGER_LIMIT] == "number.other_car_limit"
+    assert result["data"][CONF_PLUG_SENSOR] == "binary_sensor.other_car_cable"
 
 
 async def test_options_flow_charger_pickers_absent_for_legacy_entry(
@@ -402,6 +409,7 @@ async def test_options_flow_charger_pickers_absent_for_legacy_entry(
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert CONF_CHARGER_SWITCH not in result["data"]
     assert CONF_CHARGER_LIMIT not in result["data"]
+    assert CONF_PLUG_SENSOR not in result["data"]
     # The other fields still apply their defaults.
     assert CONF_TARGET_SOC in result["data"]
 

@@ -13,6 +13,8 @@ Design constraints (docs/car-integration-spec.md):
   when the plan genuinely changes.
 - Manual changes to the car win: EV Flow yields (override mode) instead of
   fighting the user.
+- Start commands are gated on an optional plug sensor: no confirmed cable,
+  no start (and no wasted wake-up).
 
 The switch is fully event-driven: it reacts to state changes of the car's
 charging switch, the car's charge limit, and EV Flow's own charge-plan
@@ -40,6 +42,7 @@ from .const import (
     CONF_BATTERY_SENSOR,
     CONF_CHARGER_LIMIT,
     CONF_CHARGER_SWITCH,
+    CONF_PLUG_SENSOR,
     CONF_TARGET_SOC,
     DEFAULT_TARGET_SOC,
     DOMAIN,
@@ -54,12 +57,12 @@ _LOGGER = logging.getLogger(__name__)
 UNAVAILABLE_STATES = ("unknown", "unavailable")
 
 
-def _charger_entity(entry: ConfigEntry, key: str) -> str | None:
-    """Charger entity id for a config entry: options override the data.
+def _configured_entity(entry: ConfigEntry, key: str) -> str | None:
+    """Entity id for a config entry key: options override the data.
 
-    Entries created before the charger pickers existed carry the entities
-    in data; entries configured (or updated) via the options flow carry
-    them in options.
+    Entries created before the pickers existed carry the entities in data;
+    entries configured (or updated) via the options flow carry them in
+    options.
     """
     return entry.options.get(key) or entry.data.get(key)
 
@@ -83,8 +86,9 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         self._hass = hass
         self._entry = entry
         # async_setup_entry guarantees a charger switch is configured.
-        self._charger_switch = _charger_entity(entry, CONF_CHARGER_SWITCH)
-        self._charger_limit = _charger_entity(entry, CONF_CHARGER_LIMIT)
+        self._charger_switch = _configured_entity(entry, CONF_CHARGER_SWITCH)
+        self._charger_limit = _configured_entity(entry, CONF_CHARGER_LIMIT)
+        self._plug_sensor = _configured_entity(entry, CONF_PLUG_SENSOR)
         self._battery_sensor = entry.data[CONF_BATTERY_SENSOR]
         self._target_soc = entry.options.get(CONF_TARGET_SOC, DEFAULT_TARGET_SOC)
         self._attr_unique_id = f"{entry.entry_id}_charger_control"
@@ -132,6 +136,8 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         tracked = [self._charger_switch]
         if self._charger_limit:
             tracked.append(self._charger_limit)
+        if self._plug_sensor:
+            tracked.append(self._plug_sensor)
         self.async_on_remove(
             async_track_state_change_event(
                 self._hass, tracked, self._on_tracked_event
@@ -256,6 +262,23 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
             return float(state.state)
         except (TypeError, ValueError):
             return None
+
+    def _read_plugged_in(self) -> bool | None:
+        """Plug sensor reading; None when unconfigured or unreadable."""
+        if not self._plug_sensor:
+            return None
+        state = self._hass.states.get(self._plug_sensor)
+        if state is None or state.state in UNAVAILABLE_STATES:
+            return None
+        return state.state == "on"
+
+    def _plug_blocks_start(self) -> bool:
+        """True when a plug sensor is configured and does not read "on".
+
+        Unknown/unavailable readings block too: when in doubt, don't wake
+        the car. Without a plug sensor the gate is disabled.
+        """
+        return bool(self._plug_sensor) and self._read_plugged_in() is not True
 
     def _read_plan(
         self, now: datetime
@@ -393,7 +416,7 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
 
         if charge_now and not car_on:
             self._stop_hysteresis = 0
-            if self._cooldown_passed(now):
+            if not self._plug_blocks_start() and self._cooldown_passed(now):
                 self._command_start(now)
         elif not charge_now and car_on:
             self._stop_hysteresis += 1
@@ -568,6 +591,7 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
             ),
             "target_switch": self._charger_switch,
             "target_limit": self._charger_limit,
+            "plugged_in": self._read_plugged_in(),
             "car_charging": self._car_on,
             "limit_manually_changed": self._limit_manual,
         }
@@ -583,7 +607,7 @@ async def async_setup_entry(
     Entries created before the switch platform existed have no charger
     switch configured; they get no entity and EV Flow stays advisory.
     """
-    if not _charger_entity(entry, CONF_CHARGER_SWITCH):
+    if not _configured_entity(entry, CONF_CHARGER_SWITCH):
         _LOGGER.info(
             "No charger switch configured for %s; charging control unavailable",
             entry.title,

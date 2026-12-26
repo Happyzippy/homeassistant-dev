@@ -20,11 +20,13 @@ from custom_components.evflow.const import (
     CONF_BATTERY_SENSOR,
     CONF_CHARGER_LIMIT,
     CONF_CHARGER_SWITCH,
+    CONF_PLUG_SENSOR,
     DOMAIN,
 )
 
 CAR_SWITCH = "switch.enyaq_charging"
 CAR_LIMIT = "number.enyaq_charge_limit"
+PLUG_SENSOR = "binary_sensor.enyaq_charging_cable"
 BATTERY = "sensor.enyaq_battery_level"
 CONTROL_ENTITY = "switch.mock_title_charger_control"
 
@@ -39,6 +41,12 @@ def car_entry_data(entry_data: dict) -> dict:
         CONF_CHARGER_SWITCH: CAR_SWITCH,
         CONF_CHARGER_LIMIT: CAR_LIMIT,
     }
+
+
+@pytest.fixture
+def plug_entry_data(car_entry_data: dict) -> dict:
+    """Config entry data including the cable/plug sensor."""
+    return {**car_entry_data, CONF_PLUG_SENSOR: PLUG_SENSOR}
 
 
 @contextlib.contextmanager
@@ -362,6 +370,97 @@ async def test_unknown_car_state_no_commands(
     await hass.async_block_till_done()
 
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Plug sensor gate
+# ---------------------------------------------------------------------------
+
+
+async def test_start_blocked_until_plugged_in(
+    hass: HomeAssistant, plug_entry_data: dict
+) -> None:
+    """Plan says charge but the cable is out: no start until plugged in."""
+    entry, switch = await _setup_car(hass, plug_entry_data)
+    calls = _mock_car_services(hass)
+    _freeze_plan(hass, entry)
+
+    hass.states.async_set(CAR_SWITCH, "off")
+    hass.states.async_set(CAR_LIMIT, "80")
+    hass.states.async_set(PLUG_SENSOR, "off")
+    await hass.async_block_till_done()
+    _set_plan(hass, entry, kwh=5.0)
+    await hass.async_block_till_done()
+
+    await switch.async_turn_on()
+    await hass.async_block_till_done()
+    assert calls == []
+    assert switch._session_active is False
+    state = hass.states.get(CONTROL_ENTITY)
+    assert state.attributes["plugged_in"] is False
+
+    # Plugging in fires an event: evaluation runs and the start goes out.
+    hass.states.async_set(PLUG_SENSOR, "on")
+    await hass.async_block_till_done()
+    assert [name for name, _ in calls] == ["number.set_value", "switch.turn_on"]
+    assert switch._session_active is True
+    assert hass.states.get(CONTROL_ENTITY).attributes["plugged_in"] is True
+
+
+async def test_start_blocked_when_plug_sensor_unavailable(
+    hass: HomeAssistant, plug_entry_data: dict
+) -> None:
+    """An unreadable plug sensor blocks starts: when in doubt, don't wake."""
+    entry, switch = await _setup_car(hass, plug_entry_data)
+    calls = _mock_car_services(hass)
+    _freeze_plan(hass, entry)
+
+    hass.states.async_set(CAR_SWITCH, "off")
+    hass.states.async_set(PLUG_SENSOR, "unavailable")
+    await hass.async_block_till_done()
+    _set_plan(hass, entry, kwh=5.0)
+    await hass.async_block_till_done()
+
+    await switch.async_turn_on()
+    await hass.async_block_till_done()
+    assert calls == []
+    assert hass.states.get(CONTROL_ENTITY).attributes["plugged_in"] is None
+
+
+async def test_stop_not_gated_by_plug_sensor(
+    hass: HomeAssistant, plug_entry_data: dict
+) -> None:
+    """The plug gate only blocks starts; stops still go out when unplugged."""
+    entry, switch = await _setup_car(hass, plug_entry_data)
+    calls = _mock_car_services(hass)
+    _freeze_plan(hass, entry)
+
+    with fake_clock(T0) as clock:
+        hass.states.async_set(CAR_SWITCH, "off")
+        hass.states.async_set(CAR_LIMIT, "80")
+        hass.states.async_set(BATTERY, "40")
+        hass.states.async_set(PLUG_SENSOR, "on")
+        await hass.async_block_till_done()
+        _set_plan(hass, entry, kwh=5.0, now=T0)
+        await hass.async_block_till_done()
+        await switch.async_turn_on()
+        await hass.async_block_till_done()
+        assert [name for name, _ in calls] == ["number.set_value", "switch.turn_on"]
+
+        hass.states.async_set(CAR_SWITCH, "on")
+        await hass.async_block_till_done()
+        # Cable pulled mid-session; the plan now says no charge.
+        hass.states.async_set(PLUG_SENSOR, "off")
+        await hass.async_block_till_done()
+        _set_plan(hass, entry, kwh=0.0, now=T0)
+        await hass.async_block_till_done()
+
+        clock[0] = T0 + timedelta(minutes=16)
+        for _ in range(3):
+            switch._evaluate(clock[0])
+        await hass.async_block_till_done()
+
+    assert len(_services_of(calls, "switch.turn_off")) == 1
 
 
 # ---------------------------------------------------------------------------

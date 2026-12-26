@@ -71,6 +71,7 @@ MAX_HOURLY_KWH = 60.0
 # Car charging control (switch platform config keys)
 CONF_CHARGER_SWITCH = "charger_switch"
 CONF_CHARGER_LIMIT = "charger_limit"
+CONF_PLUG_SENSOR = "plug_sensor"
 
 # Minimum time between any two car API commands. Every command wakes the
 # vehicle, so this is an absolute ceiling on wake-up frequency. Also used

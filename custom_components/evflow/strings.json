@@ -14,7 +14,8 @@
         "description": "Select the car's charging switch and optionally its charge limit. EV Flow only sends commands to these entities while the charger control switch is turned on (off by default).",
         "data": {
           "charger_switch": "Car charging switch",
-          "charger_limit": "Car charge limit (optional)"
+          "charger_limit": "Car charge limit (optional)",
+          "plug_sensor": "Plugged-in sensor (optional)"
         }
       },
       "name": {
@@ -42,7 +43,8 @@
           "future_price_premium": "Additive premium on prices per day ahead (DKK/kWh, 0 = off)",
           "planner": "Charge planner (LP needs scipy)",
           "charger_switch": "Car charging switch (optional — enables charging control)",
-          "charger_limit": "Car charge limit (optional)"
+          "charger_limit": "Car charge limit (optional)",
+          "plug_sensor": "Plugged-in sensor (optional — gates charging start)"
         }
       }
     }

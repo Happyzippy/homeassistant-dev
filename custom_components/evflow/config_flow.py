@@ -26,6 +26,7 @@ from .const import (
     CONF_MIN_SOC,
     CONF_NAME,
     CONF_PLANNER,
+    CONF_PLUG_SENSOR,
     CONF_PRICE_SENSOR,
     CONF_TARGET_SOC,
     DEFAULT_BATTERY_CAPACITY_KWH,
@@ -58,6 +59,9 @@ STEP_CHARGER_DATA_SCHEMA = vol.Schema(
         ),
         vol.Optional(CONF_CHARGER_LIMIT): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="number")
+        ),
+        vol.Optional(CONF_PLUG_SENSOR): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="binary_sensor")
         ),
     }
 )
@@ -204,6 +208,7 @@ class EvFlowOptionsFlow(OptionsFlow):
         for key, domain in (
             (CONF_CHARGER_SWITCH, "switch"),
             (CONF_CHARGER_LIMIT, "number"),
+            (CONF_PLUG_SENSOR, "binary_sensor"),
         ):
             current = options.get(key) or self.config_entry.data.get(key)
             marker, picker = _optional_entity_picker(key, domain, current)
