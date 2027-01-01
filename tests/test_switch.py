@@ -1076,6 +1076,178 @@ async def test_malformed_plan_and_unparseable_states(
 
 
 # ---------------------------------------------------------------------------
+# Command rejection vs. manual override
+# ---------------------------------------------------------------------------
+
+
+async def test_unconfirmed_command_rejection_is_not_manual_override(
+    hass: HomeAssistant, car_entry_data: dict
+) -> None:
+    """Car never confirms a command → rejection, not a manual override.
+
+    Models the live incident: EV Flow commands start, the car's own charging
+    profile reverts it before any poll confirms the on-state. When the
+    cooldown expires and the deviation is evaluated, EV Flow must recognize
+    a rejection (re-baseline, no override) rather than flagging manual_stop.
+    """
+    entry, switch = await _setup_car(hass, car_entry_data)
+    calls = _mock_car_services(hass)
+    _freeze_plan(hass, entry)
+
+    with fake_clock(T0) as clock:
+        hass.states.async_set(CAR_SWITCH, "off")
+        hass.states.async_set(CAR_LIMIT, "80")
+        hass.states.async_set(BATTERY, "40")
+        await hass.async_block_till_done()
+        _set_plan(hass, entry, kwh=5.0, now=T0)
+        await hass.async_block_till_done()
+
+        await switch.async_turn_on()
+        await hass.async_block_till_done()
+        assert [name for name, _ in calls] == ["number.set_value", "switch.turn_on"]
+        assert switch._commanded_state is True
+        assert switch._command_confirmed is False
+
+        # The car never turns on — polls keep reading "off" (the car's
+        # profile reverted the command). Cooldown still running.
+        clock[0] = T0 + timedelta(minutes=10)
+        switch._evaluate(clock[0])
+        assert switch._override_active is False
+        assert switch._last_command_rejected is None
+
+        # Cooldown expires; the deviation is now evaluated. The command was
+        # never confirmed → rejection, not manual override.
+        clock[0] = T0 + timedelta(minutes=16)
+        switch._evaluate(clock[0])
+        await hass.async_block_till_done()
+
+        assert switch._override_active is False
+        assert switch._last_command_rejected is not None
+        assert switch._commanded_state is False  # re-baselined to reality
+        assert switch._session_active is False
+
+        switch.async_write_ha_state()
+        state = hass.states.get(CONTROL_ENTITY)
+        assert state.attributes["override_active"] is False
+        assert state.attributes["last_command_rejected"] is not None
+
+
+async def test_confirmed_then_reversed_is_manual_override(
+    hass: HomeAssistant, car_entry_data: dict
+) -> None:
+    """Car confirms the command, then deviates → genuine manual override.
+
+    The command took effect (a poll saw the car in the commanded state), so
+    a later deviation is a real external action, not a rejection.
+    """
+    entry, switch = await _setup_car(hass, car_entry_data)
+    _mock_car_services(hass)
+    _freeze_plan(hass, entry)
+
+    with fake_clock(T0) as clock:
+        hass.states.async_set(CAR_SWITCH, "off")
+        hass.states.async_set(CAR_LIMIT, "80")
+        hass.states.async_set(BATTERY, "40")
+        await hass.async_block_till_done()
+        _set_plan(hass, entry, kwh=5.0, now=T0)
+        await hass.async_block_till_done()
+
+        await switch.async_turn_on()
+        await hass.async_block_till_done()
+        assert switch._command_confirmed is False
+
+        # The car confirms: a poll sees it charging.
+        hass.states.async_set(CAR_SWITCH, "on")
+        await hass.async_block_till_done()
+        assert switch._command_confirmed is True
+
+        # The user stops charging externally (SoC well below the limit).
+        clock[0] = T0 + timedelta(minutes=20)
+        hass.states.async_set(CAR_SWITCH, "off")
+        await hass.async_block_till_done()
+
+        assert switch._override_active is True
+        assert switch._override_reason == "manual_stop"
+        assert switch._last_command_rejected is None
+
+
+async def test_limit_poll_lag_during_cooldown_not_flagged_manual(
+    hass: HomeAssistant, car_entry_data: dict
+) -> None:
+    """Limit entity lagging behind an EV Flow push is not flagged manual.
+
+    After EV Flow pushes the target SoC, the number entity still reads the
+    old value until the next coordinator poll. Evaluations inside the
+    cooldown window must not flag limit_manually_changed — that lag is not
+    a manual change.
+    """
+    entry, switch = await _setup_car(hass, car_entry_data)
+    calls = _mock_car_services(hass)
+    _freeze_plan(hass, entry)
+
+    with fake_clock(T0) as clock:
+        # Car limit is at 50; EV Flow's target is the default 80.
+        hass.states.async_set(CAR_SWITCH, "off")
+        hass.states.async_set(CAR_LIMIT, "50")
+        hass.states.async_set(BATTERY, "40")
+        await hass.async_block_till_done()
+        _set_plan(hass, entry, kwh=5.0, now=T0)
+        await hass.async_block_till_done()
+
+        await switch.async_turn_on()
+        await hass.async_block_till_done()
+        # EV Flow pushed limit=80; _expected_limit updated optimistically.
+        assert [name for name, _ in calls] == ["number.set_value", "switch.turn_on"]
+        assert switch._expected_limit == 80.0
+        # The entity still reads 50 (poll lag).
+        assert switch._read_limit() == 50.0
+
+        # Evaluations inside the cooldown window: poll lag, not manual.
+        clock[0] = T0 + timedelta(minutes=5)
+        switch._evaluate(clock[0])
+        assert switch._limit_manual is False
+
+        clock[0] = T0 + timedelta(minutes=10)
+        switch._evaluate(clock[0])
+        assert switch._limit_manual is False
+
+        # The poll catches up: the entity now reads the pushed value.
+        hass.states.async_set(CAR_LIMIT, "80")
+        await hass.async_block_till_done()
+        clock[0] = T0 + timedelta(minutes=16)
+        switch._evaluate(clock[0])
+        assert switch._limit_manual is False
+
+
+async def test_genuine_manual_limit_change_after_settle_detected(
+    hass: HomeAssistant, car_entry_data: dict
+) -> None:
+    """A limit changed by the user after settle time is flagged manual."""
+    hass.states.async_set(CAR_LIMIT, "80")  # baseline before setup
+    entry, switch = await _setup_car(hass, car_entry_data)
+    calls = _mock_car_services(hass)
+    _freeze_plan(hass, entry)
+
+    with fake_clock(T0):
+        hass.states.async_set(CAR_SWITCH, "off")
+        hass.states.async_set(BATTERY, "40")
+        await hass.async_block_till_done()
+        _set_plan(hass, entry, kwh=0.0, now=T0)
+        await hass.async_block_till_done()
+
+        await switch.async_turn_on()
+        await hass.async_block_till_done()
+        assert calls == []  # plan says no charge, car is off: nothing to do
+        assert switch._limit_manual is False
+
+        # No recent command — cooldown has never been armed. The user
+        # changes the limit in the car's app.
+        hass.states.async_set(CAR_LIMIT, "90")
+        await hass.async_block_till_done()
+        assert switch._limit_manual is True
+
+
+# ---------------------------------------------------------------------------
 # Test charging session (evflow.test_charge service)
 # ---------------------------------------------------------------------------
 

@@ -101,6 +101,11 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         self._car_on: bool | None = None
         # Last car state EV Flow commanded (None = never commanded).
         self._commanded_state: bool | None = None
+        # Whether the car has confirmed the last commanded state (matched it
+        # in a poll). False means the command may have been rejected.
+        self._command_confirmed: bool = True
+        # Set when the car reverted a command without ever confirming it.
+        self._last_command_rejected: datetime | None = None
         # Last charge limit value EV Flow pushed (None = never pushed).
         self._expected_limit: float | None = None
         # Set when the limit was changed outside EV Flow's own commands.
@@ -156,6 +161,7 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         # Accept the car's current state as the baseline: enabling control
         # never fights whatever the car is already doing.
         self._commanded_state = self._read_car_on()
+        self._command_confirmed = True
         self._car_on = self._commanded_state
         self._clear_override()
         self._stop_hysteresis = 0
@@ -357,13 +363,17 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         self._was_in_window = in_window
 
         # A charge limit changed outside EV Flow's own commands is respected:
-        # the target SoC is no longer pushed at session start.
+        # the target SoC is no longer pushed at session start. Detection is
+        # gated on the command cooldown: after EV Flow pushes a limit the
+        # entity still reads the old value until the next coordinator poll,
+        # and that lag is not a manual change.
         limit = self._read_limit()
         if (
             limit is not None
             and self._expected_limit is not None
             and limit != self._expected_limit
             and not self._limit_manual
+            and self._cooldown_passed(now)
         ):
             self._limit_manual = True
             _LOGGER.info(
@@ -380,6 +390,16 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         if self._commanded_state is None and car_on is not None:
             self._commanded_state = car_on
 
+        # Command confirmation: when the car's polled state matches the last
+        # commanded state, the command took effect. Until then the command
+        # is unconfirmed and a deviation means rejection, not user action.
+        if (
+            car_on is not None
+            and self._commanded_state is not None
+            and car_on == self._commanded_state
+        ):
+            self._command_confirmed = True
+
         # External change detection: the car state deviates from the last
         # commanded state after the command had time to settle (the car's
         # coordinator polls every 5 minutes, so a fresh command may not be
@@ -390,6 +410,23 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
             and car_on != self._commanded_state
             and self._cooldown_passed(now)
         ):
+            if not self._command_confirmed:
+                # The car never showed the commanded state: the command was
+                # rejected (e.g. the car's own charging profile reverted
+                # it). This is not a manual override — re-baseline and let
+                # the normal cooldown gate any retry.
+                _LOGGER.warning(
+                    "Car %s rejected command (wanted %s, shows %s); "
+                    "will not retry until cooldown passes",
+                    self._entry.title,
+                    self._commanded_state,
+                    car_on,
+                )
+                self._last_command_rejected = now
+                self._commanded_state = car_on
+                self._session_active = False
+                self._stop_hysteresis = 0
+                return
             if car_on:
                 self._enter_override("manual_start", now)
             elif self._looks_like_native_finish():
@@ -515,6 +552,8 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         """Begin a charging session: limit + start together (one wake-up)."""
         self._last_command_time = now
         self._commanded_state = True
+        self._command_confirmed = False
+        self._last_command_rejected = None
         self._session_active = True
         self._stop_hysteresis = 0
         self._hass.async_create_task(self._async_send_start())
@@ -552,6 +591,8 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
         """Stop a charging session after hysteresis and cooldown."""
         self._last_command_time = now
         self._commanded_state = False
+        self._command_confirmed = False
+        self._last_command_rejected = None
         self._session_active = False
         self._stop_hysteresis = 0
         self._hass.async_create_task(self._async_send_stop())
@@ -587,6 +628,11 @@ class EvFlowChargerControlSwitch(SwitchEntity, RestoreEntity):
             "last_command_time": (
                 self._last_command_time.isoformat()
                 if self._last_command_time
+                else None
+            ),
+            "last_command_rejected": (
+                self._last_command_rejected.isoformat()
+                if self._last_command_rejected
                 else None
             ),
             "target_switch": self._charger_switch,
