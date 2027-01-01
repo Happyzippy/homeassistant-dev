@@ -16,3 +16,41 @@ clear_override:
     entity:
       integration: evflow
       domain: switch
+
+test_charge:
+  name: Test charging session
+  description: >-
+    Inject a temporary test charging window into the charge plan, starting
+    now. The charger control switch executes it through its normal path
+    (control switch must be on; plug sensor and command cooldown apply), and
+    the window disappears from the plan when it expires. Target specific
+    charge plan sensors, or leave untargeted to apply to all of them.
+  target:
+    entity:
+      integration: evflow
+      domain: sensor
+  fields:
+    kwh:
+      name: Energy
+      description: >-
+        Planned energy for the test window in kWh. Must be at least 0.1 to
+        count as "charge now" for the charger control switch.
+      default: 1.0
+      selector:
+        number:
+          min: 0.1
+          max: 100.0
+          step: 0.1
+          unit_of_measurement: kWh
+          mode: box
+    duration_minutes:
+      name: Duration
+      description: Length of the test window in minutes.
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 120
+          step: 1
+          unit_of_measurement: min
+          mode: box

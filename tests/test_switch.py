@@ -13,6 +13,7 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
+    async_fire_time_changed,
     mock_restore_cache,
 )
 
@@ -1072,3 +1073,74 @@ async def test_malformed_plan_and_unparseable_states(
 
     # A naive datetime is normalized, not crashed on.
     switch._evaluate(datetime(2026, 1, 5, 12, 0))
+
+
+# ---------------------------------------------------------------------------
+# Test charging session (evflow.test_charge service)
+# ---------------------------------------------------------------------------
+
+PLAN_ENTITY = "sensor.mock_title_charge_plan"
+
+
+async def test_test_charge_service_runs_session_through_normal_path(
+    hass: HomeAssistant, car_entry_data: dict
+) -> None:
+    """The service injects a plan window; the switch starts and stops on it.
+
+    Real time is used throughout (the expiry timer is a real point-in-time
+    timer); cooldown is exercised by passing explicit `now` values to
+    _evaluate, as the other tests do.
+    """
+    # SOC above target: the normal plan never charges on its own.
+    hass.states.async_set(CAR_SWITCH, "off")
+    hass.states.async_set(CAR_LIMIT, "80")
+    hass.states.async_set(BATTERY, "95")
+    entry, switch = await _setup_car(hass, car_entry_data)
+    calls = _mock_car_services(hass)
+
+    await switch.async_turn_on()
+    await hass.async_block_till_done()
+    assert calls == []
+
+    # The service injects a test window into the charge plan...
+    await hass.services.async_call(
+        DOMAIN,
+        "test_charge",
+        {"kwh": 1.0, "duration_minutes": 10},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    # ...and the switch executes it like any plan-driven start: one
+    # wake-up, limit first, then start.
+    assert [name for name, _ in calls] == ["number.set_value", "switch.turn_on"]
+    assert calls[0][1] == {"entity_id": CAR_LIMIT, "value": 80.0}
+    assert calls[1][1] == {"entity_id": CAR_SWITCH}
+    assert switch._session_active is True
+
+    # The car confirms the start.
+    hass.states.async_set(CAR_SWITCH, "on")
+    await hass.async_block_till_done()
+
+    # When the window expires the plan reverts to "no charge". The plan
+    # state write re-evaluates the switch (hysteresis 1), but the command
+    # cooldown from the start still blocks a stop.
+    plan_state = hass.states.get(PLAN_ENTITY)
+    test_window = next(
+        w for w in plan_state.attributes["windows"] if w.get("test")
+    )
+    end = datetime.fromisoformat(test_window["end"])
+    async_fire_time_changed(hass, end + timedelta(seconds=1))
+    await hass.async_block_till_done()
+    assert not any(name == "switch.turn_off" for name, _ in calls)
+    assert switch._stop_hysteresis >= 1
+
+    # After the cooldown, consecutive "no charge" evaluations reach the
+    # hysteresis threshold and the switch stops the session.
+    later = dt_util.utcnow() + timedelta(minutes=16)
+    switch._evaluate(later)
+    switch._evaluate(later)
+    await hass.async_block_till_done()
+    assert [name for name, _ in calls].count("switch.turn_off") == 1
+    assert _services_of(calls, "switch.turn_off")[0]["entity_id"] == CAR_SWITCH
+    assert switch._session_active is False

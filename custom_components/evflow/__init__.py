@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 
-from .const import DOMAIN
+from .const import CHARGE_THRESHOLD_KWH, DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = ["sensor", "switch"]
 
@@ -43,10 +47,46 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 continue
             obj.clear_override_manual()
 
+    async def handle_test_charge(call: ServiceCall) -> None:
+        """Inject a temporary test charging window into the charge plan.
+
+        The window starts now and lasts ``duration_minutes``; the charger
+        control switch executes it through its normal gated path (control
+        switch on, plug sensor, command cooldown) and the plan reverts when
+        the window expires.
+        """
+        from .sensor import EvFlowChargePlanSensor
+
+        try:
+            kwh = float(call.data.get("kwh", 1.0))
+            duration = float(call.data.get("duration_minutes", 10))
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"Invalid test_charge parameters: {err}") from err
+        if kwh <= 0 or duration <= 0:
+            raise ValueError("kwh and duration_minutes must be positive")
+        if kwh < CHARGE_THRESHOLD_KWH:
+            _LOGGER.warning(
+                "test_charge kwh=%s is below the %.1f kWh charge threshold; "
+                "the window will not trigger a charging start",
+                kwh,
+                CHARGE_THRESHOLD_KWH,
+            )
+        target_ids = call.data.get("entity_id")
+        if isinstance(target_ids, str):
+            target_ids = [target_ids]
+        for obj in hass.data.get(DOMAIN, {}).values():
+            if not isinstance(obj, EvFlowChargePlanSensor):
+                continue
+            if target_ids and obj.entity_id not in target_ids:
+                continue
+            obj.start_test_window(kwh, duration)
+
     if not hass.services.has_service(DOMAIN, "backfill"):
         hass.services.async_register(DOMAIN, "backfill", handle_backfill)
     if not hass.services.has_service(DOMAIN, "clear_override"):
         hass.services.async_register(DOMAIN, "clear_override", handle_clear_override)
+    if not hass.services.has_service(DOMAIN, "test_charge"):
+        hass.services.async_register(DOMAIN, "test_charge", handle_test_charge)
 
     return True
 

@@ -42,6 +42,7 @@ class PlanWindow(TypedDict, total=False):
     start: str
     end: str
     kwh: float
+    test: bool
 
 
 class PlanAttributes(TypedDict, total=False):

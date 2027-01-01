@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import TypedDict, cast
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import (
+    async_track_point_in_time,
     async_track_state_change_event,
     async_track_time_change,
 )
@@ -56,9 +57,17 @@ from .forecast import (
 from .forecast import bucket_key as _bucket_key
 from .forecast import daytype_key as _daytype_key  # noqa: F401  (re-export)
 from .planner import PlanResult, plan_charge, plan_charge_lp, window_spans
-from .schemas import ForecastAttributes, PlanAttributes, WindowsAttributes
+from .schemas import ForecastAttributes, PlanAttributes, PlanWindow, WindowsAttributes
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _TestWindow(TypedDict):
+    """An active test charging window overlay (runtime state, not published)."""
+
+    start: datetime
+    end: datetime
+    kwh: float
 
 
 class EvFlowUsageForecastSensor(SensorEntity):
@@ -463,6 +472,9 @@ class EvFlowChargePlanSensor(SensorEntity):
             CONF_FUTURE_PRICE_PREMIUM, DEFAULT_FUTURE_PRICE_PREMIUM
         )
         self._planner = opts.get(CONF_PLANNER, DEFAULT_PLANNER)
+        # Active test charging window overlay (evflow.test_charge service).
+        self._test_window: _TestWindow | None = None
+        self._test_window_cancel: CALLBACK_TYPE | None = None
 
     async def async_added_to_hass(self) -> None:
         """Recalculate on SOC/price/forecast changes and every hour."""
@@ -495,6 +507,88 @@ class EvFlowChargePlanSensor(SensorEntity):
         self._recalc()
         self.async_write_ha_state()
 
+    @callback
+    def start_test_window(self, kwh: float, duration_minutes: float) -> None:
+        """Inject a temporary test charging window into the published plan.
+
+        The overlay is merged into every recalculation until the window
+        expires, so the charger control switch reads a normal "charge now"
+        plan and executes the session through its regular gated path.
+        Called by the evflow.test_charge service.
+        """
+        now = dt_util.utcnow()
+        end = now + timedelta(minutes=duration_minutes)
+        if self._test_window_cancel is not None:
+            self._test_window_cancel()
+            self._test_window_cancel = None
+        self._test_window = {"start": now, "end": end, "kwh": kwh}
+        self._test_window_cancel = async_track_point_in_time(
+            self._hass, self._on_test_window_expired, end
+        )
+        self._recalc()
+        self.async_write_ha_state()
+
+    @callback
+    def _on_test_window_expired(self, now: datetime) -> None:
+        """Drop the expired test window and republish the plain plan."""
+        self._test_window = None
+        self._test_window_cancel = None
+        self._recalc()
+        self.async_write_ha_state()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel the test-window expiry timer when the entity is removed."""
+        if self._test_window_cancel is not None:
+            self._test_window_cancel()
+            self._test_window_cancel = None
+        await super().async_will_remove_from_hass()
+
+    def _apply_test_window(self, attrs: PlanAttributes, now: datetime) -> None:
+        """Merge an active test window into the plan attributes being published.
+
+        Raises the covered hours' planned kWh to at least the test energy (so
+        the plan reads "charge now") and appends the window to the windows
+        list. The overlay survives recalculations until the window expires.
+        """
+        tw = self._test_window
+        if tw is None or now >= tw["end"]:
+            return
+        start = tw["start"]
+        end = tw["end"]
+        kwh = tw["kwh"]
+        charge_plan = attrs.get("charge_plan") or []
+        if not attrs.get("forecast_start") or not charge_plan:
+            # No forecast yet: synthesize a minimal plan around the window so
+            # the plan still reads as valid for the charger control switch.
+            fs = start.replace(minute=0, second=0, microsecond=0)
+            hours = int((end - fs).total_seconds() // 3600) + 1
+            attrs["forecast_start"] = fs.isoformat()
+            charge_plan = [0.0] * hours
+            attrs["soc_projection"] = []
+        fs = datetime.fromisoformat(str(attrs["forecast_start"]))
+        first = max(0, int((start - fs).total_seconds() // 3600))
+        last = min(len(charge_plan) - 1, int((end - fs).total_seconds() // 3600))
+        for i in range(first, last + 1):
+            charge_plan[i] = max(float(charge_plan[i]), kwh)
+        attrs["charge_plan"] = charge_plan
+        window: PlanWindow = {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "kwh": kwh,
+            "test": True,
+        }
+        attrs["windows"] = [*(attrs.get("windows") or []), window]
+        next_start = attrs.get("next_charge_start")
+        if next_start is None:
+            attrs["next_charge_start"] = start.isoformat()
+        else:
+            try:
+                earlier = start < datetime.fromisoformat(next_start)
+            except ValueError:
+                earlier = True
+            if earlier:
+                attrs["next_charge_start"] = start.isoformat()
+
     def _window_spans(self, start: datetime) -> list[tuple[int, int]]:
         """Window hour spans from the charge-windows sensor's attributes.
 
@@ -518,6 +612,7 @@ class EvFlowChargePlanSensor(SensorEntity):
 
     def _recalc(self) -> None:
         """Run the planner over the current forecast, windows, prices, and SOC."""
+        now = dt_util.utcnow()
         fstate = self._hass.states.get(self._forecast_sensor.entity_id)
         attrs = (
             cast(ForecastAttributes, fstate.attributes) if fstate is not None else {}
@@ -525,8 +620,7 @@ class EvFlowChargePlanSensor(SensorEntity):
         forecast_avg = attrs.get("forecast_avg") or []
         day_max_raw = attrs.get("day_max") or {}
         if not forecast_avg:
-            self._attr_native_value = "none"
-            self._attr_extra_state_attributes = cast(
+            plan_attrs = cast(
                 PlanAttributes,
                 {
                     "forecast_start": None,
@@ -535,6 +629,9 @@ class EvFlowChargePlanSensor(SensorEntity):
                     "next_charge_start": None,
                 },
             )
+            self._apply_test_window(plan_attrs, now)
+            self._attr_native_value = plan_attrs.get("next_charge_start") or "none"
+            self._attr_extra_state_attributes = plan_attrs
             return
         day_max = {int(k): float(v) for k, v in day_max_raw.items()}
         start = datetime.fromisoformat(attrs["forecast_start"])
@@ -612,7 +709,6 @@ class EvFlowChargePlanSensor(SensorEntity):
                 spans,
                 elapsed=elapsed,
             )
-        self._attr_native_value = plan["next_charge_start"] or "none"
         plan_attrs: PlanAttributes = {
             "forecast_start": attrs["forecast_start"],
             "charge_plan": plan["charge_plan"],
@@ -624,6 +720,8 @@ class EvFlowChargePlanSensor(SensorEntity):
             "charger_power_kw": self._charger_kw,
             "planner": planner_used,
         }
+        self._apply_test_window(plan_attrs, now)
+        self._attr_native_value = plan_attrs.get("next_charge_start") or "none"
         self._attr_extra_state_attributes = plan_attrs
 
 

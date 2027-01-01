@@ -1326,3 +1326,221 @@ async def test_plan_sensor_recalc_never_calls_window_spans(
     state = hass.states.get("sensor.mock_title_charge_plan")
     assert state is not None
     assert isinstance(state.attributes["charge_plan"], list)
+
+
+# ---------------------------------------------------------------------------
+# Test charging window (evflow.test_charge service)
+# ---------------------------------------------------------------------------
+
+PLAN_SENSOR = "sensor.mock_title_charge_plan"
+
+
+def _test_windows(hass: HomeAssistant) -> list[dict]:
+    """Test windows currently published in the charge plan's attributes."""
+    state = hass.states.get(PLAN_SENSOR)
+    return [w for w in state.attributes.get("windows") or [] if w.get("test")]
+
+
+async def test_test_charge_service_injects_window(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """The service raises the covered hours and adds a marked test window."""
+    await _setup(hass, entry_data)
+    # SOC above target: the normal plan never charges, so any charge now
+    # comes from the test window alone.
+    hass.states.async_set("sensor.enyaq_battery_level", "95")
+    await hass.async_block_till_done()
+    entry_id = next(iter(hass.data[DOMAIN]))
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+
+    await hass.services.async_call(
+        DOMAIN,
+        "test_charge",
+        {"kwh": 2.5, "duration_minutes": 10},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    state = hass.states.get(PLAN_SENSOR)
+    windows = _test_windows(hass)
+    assert len(windows) == 1
+    window = windows[0]
+    assert window["kwh"] == 2.5
+    start = datetime.fromisoformat(window["start"])
+    end = datetime.fromisoformat(window["end"])
+    assert end - start == timedelta(minutes=10)
+    assert abs((start - dt_util.utcnow()).total_seconds()) < 60
+
+    # The current hour's planned kWh is raised to at least the test energy.
+    fs = datetime.fromisoformat(state.attributes["forecast_start"])
+    idx = int((dt_util.utcnow() - fs).total_seconds() // 3600)
+    assert state.attributes["charge_plan"][idx] >= 2.5
+    assert state.attributes["next_charge_start"] == window["start"]
+
+    # The overlay survives plan recalculations while the window is active.
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    assert len(_test_windows(hass)) == 1
+    state = hass.states.get(PLAN_SENSOR)
+    assert state.attributes["charge_plan"][idx] >= 2.5
+
+
+async def test_test_charge_service_defaults(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """Untargeted call with no fields uses 1 kWh over 10 minutes."""
+    await _setup(hass, entry_data)
+    await hass.services.async_call(DOMAIN, "test_charge", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    windows = _test_windows(hass)
+    assert len(windows) == 1
+    assert windows[0]["kwh"] == 1.0
+    start = datetime.fromisoformat(windows[0]["start"])
+    end = datetime.fromisoformat(windows[0]["end"])
+    assert end - start == timedelta(minutes=10)
+
+
+async def test_test_charge_window_expires(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """When the window expires the overlay drops and the plan reverts."""
+    await _setup(hass, entry_data)
+    hass.states.async_set("sensor.enyaq_battery_level", "95")
+    await hass.async_block_till_done()
+    entry_id = next(iter(hass.data[DOMAIN]))
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+
+    await hass.services.async_call(
+        DOMAIN, "test_charge", {"kwh": 3.0}, blocking=True
+    )
+    await hass.async_block_till_done()
+    state = hass.states.get(PLAN_SENSOR)
+    fs = datetime.fromisoformat(state.attributes["forecast_start"])
+    idx = int((dt_util.utcnow() - fs).total_seconds() // 3600)
+    assert state.attributes["charge_plan"][idx] >= 3.0
+    end = datetime.fromisoformat(_test_windows(hass)[0]["end"])
+
+    # Recalculations before expiry keep the overlay.
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    assert _test_windows(hass)
+
+    # The expiry timer drops it and republishes the plain plan.
+    async_fire_time_changed(hass, end + timedelta(seconds=1))
+    await hass.async_block_till_done()
+    assert _test_windows(hass) == []
+    state = hass.states.get(PLAN_SENSOR)
+    assert state.attributes["charge_plan"][idx] < 3.0
+
+
+async def test_test_charge_replaces_active_window(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """A second call replaces the window and cancels the old expiry timer."""
+    await _setup(hass, entry_data)
+    await hass.services.async_call(
+        DOMAIN,
+        "test_charge",
+        {"kwh": 1.0, "duration_minutes": 10},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    first_end = datetime.fromisoformat(_test_windows(hass)[0]["end"])
+
+    await hass.services.async_call(
+        DOMAIN,
+        "test_charge",
+        {"kwh": 5.0, "duration_minutes": 30},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    windows = _test_windows(hass)
+    assert len(windows) == 1
+    assert windows[0]["kwh"] == 5.0
+    start = datetime.fromisoformat(windows[0]["start"])
+    end = datetime.fromisoformat(windows[0]["end"])
+    assert end - start == timedelta(minutes=30)
+
+    # The cancelled timer must not drop the replacement window.
+    async_fire_time_changed(hass, first_end + timedelta(seconds=1))
+    await hass.async_block_till_done()
+    assert len(_test_windows(hass)) == 1
+
+
+async def test_test_charge_service_validation(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """Non-positive or non-numeric parameters are rejected."""
+    await _setup(hass, entry_data)
+    with pytest.raises(ValueError):
+        await hass.services.async_call(
+            DOMAIN, "test_charge", {"kwh": 0}, blocking=True
+        )
+    with pytest.raises(ValueError):
+        await hass.services.async_call(
+            DOMAIN, "test_charge", {"duration_minutes": -5}, blocking=True
+        )
+    with pytest.raises(ValueError):
+        await hass.services.async_call(
+            DOMAIN, "test_charge", {"kwh": "abc"}, blocking=True
+        )
+    assert _test_windows(hass) == []
+
+
+async def test_test_charge_service_targeting(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """Targeting a different entity does nothing; the plan sensor works."""
+    await _setup(hass, entry_data)
+    await hass.services.async_call(
+        DOMAIN, "test_charge", {"entity_id": "sensor.other"}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert _test_windows(hass) == []
+
+    await hass.services.async_call(
+        DOMAIN, "test_charge", {"entity_id": PLAN_SENSOR}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert len(_test_windows(hass)) == 1
+
+
+async def test_test_charge_without_forecast_synthesizes_plan(
+    hass: HomeAssistant, entry_data: dict
+) -> None:
+    """With no forecast data the overlay still publishes a readable plan."""
+    await _setup(hass, entry_data)
+    entry_id = next(iter(hass.data[DOMAIN]))
+    forecast = hass.data[DOMAIN][entry_id]
+    plan_sensor = hass.data[DOMAIN][f"{entry_id}_plan"]
+
+    # Simulate a forecast sensor that has no data yet.
+    forecast._attr_native_value = 0.0
+    forecast._attr_extra_state_attributes = {
+        "forecast_start": None,
+        "elapsed_hours": 0,
+        "forecast_avg": [],
+        "forecast_max": [],
+        "day_totals": {},
+        "day_max": {},
+    }
+    forecast.async_write_ha_state()
+    await hass.async_block_till_done()
+    plan_sensor._recalc()
+    plan_sensor.async_write_ha_state()
+    await hass.async_block_till_done()
+    assert hass.states.get(PLAN_SENSOR).attributes["charge_plan"] == []
+
+    await hass.services.async_call(
+        DOMAIN, "test_charge", {"kwh": 2.0}, blocking=True
+    )
+    await hass.async_block_till_done()
+    state = hass.states.get(PLAN_SENSOR)
+    assert state.attributes["forecast_start"] is not None
+    assert state.attributes["charge_plan"]
+    assert max(state.attributes["charge_plan"]) >= 2.0
+    assert len(_test_windows(hass)) == 1
+    assert state.state != "none"
